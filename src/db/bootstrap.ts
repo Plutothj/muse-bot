@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 
-import { db, libsqlClient } from '../db/index.js';
+import { db, libsqlClient } from './index.js';
 
 /**
  * Boot-time schema bootstrap.

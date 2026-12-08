@@ -3,6 +3,7 @@ import { RequestContext } from '@mastra/core/request-context';
 import { createUIMessageStream, createUIMessageStreamResponse } from 'ai';
 
 import { getLiveSnapshot } from './liveContext.js';
+import { buildLiveContextBlock } from '../mastra/prompts/systemPrompt.js';
 import { getAgentStatus, updateAgentStatus } from './agentStatus.js';
 import {
   appendMessageChunk,
@@ -13,6 +14,9 @@ import {
 import { accountTokens, finishRun, registerRun, TIER_LIMITS } from './runRegistry.js';
 import { guardFor, releaseGuard } from './loopGuard.js';
 import { recordUsage, usageFromChunk } from './tokenBudget.js';
+import { routeIntent } from './intentRouter.js';
+import { clearToolResults, describeClearResult } from './toolResultClearing.js';
+import { spillToolResult } from './toolResultSpill.js';
 import { recordTrace } from './skillCrystallizer.js';
 
 function nextEventMinutes(startAt?: string): number | string {
@@ -210,9 +214,13 @@ export async function chatStreamHandler(c: Context) {
   const assistantMessageId = body.messageId ?? `msg-${crypto.randomUUID()}`;
   const textId = `txt-${Date.now()}`;
 
+  // Classify before registering the run: the tier decides the step/timeout/token
+  // budget, so a greeting must not inherit the heavy allowance and vice versa.
+  const route = await routeIntent(prompt);
+
   // Budgeted, cancellable run: the phone's stop button and the token ceiling
   // both go through this AbortController.
-  const run = registerRun({ threadId, tier: 'standard', label: prompt.slice(0, 60) });
+  const run = registerRun({ threadId, tier: route.tier, label: prompt.slice(0, 60) });
   const loopGuard = guardFor(run.runId);
   const limits = TIER_LIMITS[run.tier];
   let abortReason: string | null = null;
@@ -257,6 +265,33 @@ export async function chatStreamHandler(c: Context) {
       .catch((error) => console.warn('[chatStream] chunk persist failed', error));
   };
 
+  // Text deltas arrive 30-50x per second. Writing one row each would mean
+  // thousands of small writes on a long answer, so they are coalesced in memory
+  // and flushed as a single chunk. Tool results, approval cards and the stream
+  // end still persist immediately — those are the points a reconnect needs.
+  const FLUSH_INTERVAL_MS = 500;
+  let pendingText = '';
+  let flushTimer: ReturnType<typeof setInterval> | null = null;
+
+  const flushPendingText = () => {
+    if (!pendingText) return;
+    const buffered = pendingText;
+    pendingText = '';
+    persistChunk({ type: 'text-delta', id: textId, delta: buffered });
+  };
+
+  const startFlushTimer = () => {
+    if (flushTimer) return;
+    flushTimer = setInterval(flushPendingText, FLUSH_INTERVAL_MS);
+    flushTimer.unref?.();
+  };
+
+  const stopFlushTimer = () => {
+    if (!flushTimer) return;
+    clearInterval(flushTimer);
+    flushTimer = null;
+  };
+
   const stream = createUIMessageStream({
     execute: async ({ writer }) => {
       const assembler = new MessageAssembler();
@@ -274,7 +309,42 @@ export async function chatStreamHandler(c: Context) {
           memory: { thread: threadId, resource: resourceId },
           requestContext,
           maxSteps: limits.maxSteps,
+          model: route.model,
           abortSignal: run.controller.signal,
+          // The volatile device snapshot rides in as the message immediately
+          // before the user turn. Putting it in the system prompt would
+          // invalidate the cached prefix on every battery tick.
+          //
+          // Tool-result clearing runs over this same injected context: older
+          // results collapse to a placeholder, oversized ones are truncated
+          // and their full body is written to the sandbox.
+          context: (() => {
+            const injected: Array<{ role: 'system'; content: string }> = [];
+            if (contextPatch) {
+              injected.push({ role: 'system', content: buildLiveContextBlock(contextPatch) });
+            }
+            // The router already judged this turn splittable; saying so here
+            // (rather than guessing again in the prompt) is what turns the
+            // decision into an actual parallel dispatch instead of a hint.
+            if (route.suggestPlan) {
+              injected.push({
+                role: 'system',
+                content:
+                  '<plan_hint>本轮请求包含可并行分支，请用 dispatch_parallel_plan 拆成 2-6 条互不依赖的泳道，不要串行挨个做。</plan_hint>',
+              });
+            }
+            const cleared = clearToolResults(injected, {
+              spill: (entry) => {
+                void spillToolResult(entry).catch((error) =>
+                  console.warn('[chatStream] tool result spill failed', error),
+                );
+              },
+            });
+            if (cleared.cleared > 0 || cleared.truncated > 0) {
+              console.log(`[chatStream] ${describeClearResult(cleared)}`);
+            }
+            return injected.length > 0 ? cleared.messages : undefined;
+          })(),
           // Step guard: stop retrying, and force a summary on the last step
           // instead of ending with a half-finished tool loop.
           onIterationComplete: ({ iteration, toolCalls }: { iteration: number; toolCalls: Array<{ name: string; args: Record<string, unknown> }> }) => {
@@ -320,8 +390,19 @@ export async function chatStreamHandler(c: Context) {
           for (const part of translateChunk(chunk, textId)) {
             writer.write(part as never);
             assembler.push(part);
-            // Storing every forwarded chunk is what powers /resume.
-            if (part.type !== 'error') persistChunk(part);
+
+            if (part.type === 'text-delta') {
+              pendingText += String(part.delta ?? '');
+              startFlushTimer();
+              continue;
+            }
+
+            // Cards and tool events are resumable checkpoints: flush any text
+            // first so a replay never shows a card before its preceding prose.
+            if (part.type !== 'error') {
+              flushPendingText();
+              persistChunk(part);
+            }
           }
         }
       } catch (error) {
@@ -342,6 +423,9 @@ export async function chatStreamHandler(c: Context) {
         writer.write({ type: 'error', errorText: message });
         assembler.push({ type: 'error', errorText: message });
       } finally {
+        stopFlushTimer();
+        flushPendingText();
+
         writer.write({ type: 'text-end', id: textId });
         assembler.push({ type: 'text-end' });
         assembler.flushText();
@@ -400,6 +484,13 @@ export async function chatStreamHandler(c: Context) {
   if (origin && allowed.includes(origin)) {
     response.headers.set('Access-Control-Allow-Origin', origin);
     response.headers.set('Access-Control-Allow-Credentials', 'true');
+    // Without this, browser fetch() cannot read the two ids below — they come
+    // back as null and both resume and the stop button silently stop working
+    // in the web preview.
+    response.headers.set(
+      'Access-Control-Expose-Headers',
+      'X-Muse-Message-Id, X-Muse-Run-Id',
+    );
     response.headers.append('Vary', 'Origin');
   }
   // The client needs the id to resume this exact message, and the run id to

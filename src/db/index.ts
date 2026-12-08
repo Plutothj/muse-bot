@@ -7,14 +7,14 @@ import * as schema from './schema.js';
  * Business database connection.
  *
  * The same LibSQL client is handed to both Drizzle (typed repository queries)
- * and the few places that still need raw SQL (Mastra knowledge store, schema
- * bootstrap). One connection per process keeps writes serialized.
+ * and the few places that still need raw SQL (schema bootstrap). One connection
+ * per process keeps writes serialized.
+ *
+ * Intentionally NOT `knowledge.db`: that file is Mastra's knowledge/vector store
+ * with ~60 internal tables, so sharing it lets `drizzle-kit push` collide with
+ * Mastra's own migrations. `KNOWLEDGE_DB_URL` is deliberately not consulted.
  */
-const url =
-  process.env.DATABASE_URL ??
-  process.env.EVENTS_DB_URL ??
-  process.env.KNOWLEDGE_DB_URL ??
-  'file:./knowledge.db';
+const url = process.env.DATABASE_URL ?? process.env.EVENTS_DB_URL ?? 'file:./muse.db';
 
 export const libsqlClient = createClient({
   url,

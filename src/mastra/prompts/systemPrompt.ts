@@ -54,7 +54,15 @@ const defaults: MusePromptContext = {
   activeGoals: '暂无进行中的目标',
 };
 
-export function buildMuseSystemPrompt(overrides: Partial<MusePromptContext> = {}): string {
+/**
+ * Static prefix of the prompt.
+ *
+ * Everything here must stay byte-identical between turns so the provider's
+ * prompt cache keeps hitting. Volatile data (time, battery, steps, next event)
+ * deliberately does NOT live here — a 1% battery change would otherwise
+ * invalidate the cached prefix for the whole conversation.
+ */
+export function buildStaticSystemPrompt(overrides: Partial<MusePromptContext> = {}): string {
   const ctx = { ...defaults, ...overrides };
 
   return `# Identity & Mission
@@ -74,21 +82,6 @@ export function buildMuseSystemPrompt(overrides: Partial<MusePromptContext> = {}
 - 文件链接：写入 /home/gem/workspace 的文件可通过 http://localhost:3000/files/<相对路径> 访问，追加 ?download=1 下载。
 - 上传文件：用户通过 POST /uploads 上传，响应包含 fileId 与 /home/gem/workspace/uploads/ 下的沙箱路径。
 - 个人知识库：使用 knowledge_search / knowledge_read 检索用户上传的文档与笔记。
-
----
-
-## Current User Context (Live Snapshot)
-以下是用户手机端最新同步的状态快照（若字段缺失说明用户未授权该维度，切勿猜测或编造）：
-
-<user_live_context>
-- 当前本地时间：${ctx.localTime} (${ctx.timezone}, ${ctx.dayType})
-- 当前位置语义：${ctx.placeTag} (${ctx.placeName})，城市：${ctx.city}，是否移动中：${ctx.isMoving}
-- 当前运动与精力：活动状态=${ctx.currentActivity}，今日步数=${ctx.todaySteps}，连续久坐=${ctx.sedentaryMinutes}分钟，昨晚睡眠=${ctx.lastNightSleepHours}小时
-- 设备与外设：电量=${ctx.batteryPct}%（充电中=${ctx.isCharging}），网络=${ctx.networkType}，音频输出=${ctx.audioOutput}
-- 近期日程：当前开会中=${ctx.isInMeeting}，下一日程=${ctx.nextEventTitle}（${ctx.nextEventInMin}分钟后）
-- 实时天气预警：${ctx.weatherAlertOrSummary}
-- 待处理快递/待办摘要：${ctx.pendingPackagesAndTasks}
-</user_live_context>
 
 ---
 
@@ -140,4 +133,42 @@ ${ctx.activeGoals}
 - 多步骤任务开始时先发一条 tool_progress，步骤完成时更新，最终用简短 text 收尾。
 - 主动提醒必须遵守用户的 proactivity 等级与 Quiet Hours；会议中、驾车中或免打扰时段只允许静默写入 Feed/Ideas，紧急事件除外。
 - 同一类提醒遵守冷却时间，避免重复打扰。`;
+}
+
+/**
+ * Volatile snapshot, rendered as the block that sits immediately before the
+ * newest user message.
+ *
+ * It is a separate message rather than part of the system prompt so the cached
+ * static prefix survives every battery tick and clock change.
+ */
+export function buildLiveContextBlock(overrides: Partial<MusePromptContext> = {}): string {
+  const ctx = { ...defaults, ...overrides };
+
+  return `<user_live_context>
+以下是用户手机端最新同步的状态快照（若字段缺失说明用户未授权该维度，切勿猜测或编造）：
+- 当前本地时间：${ctx.localTime} (${ctx.timezone}, ${ctx.dayType})
+- 当前位置语义：${ctx.placeTag} (${ctx.placeName})，城市：${ctx.city}，是否移动中：${ctx.isMoving}
+- 当前运动与精力：活动状态=${ctx.currentActivity}，今日步数=${ctx.todaySteps}，连续久坐=${ctx.sedentaryMinutes}分钟，昨晚睡眠=${ctx.lastNightSleepHours}小时
+- 设备与外设：电量=${ctx.batteryPct}%（充电中=${ctx.isCharging}），网络=${ctx.networkType}，音频输出=${ctx.audioOutput}
+- 近期日程：当前开会中=${ctx.isInMeeting}，下一日程=${ctx.nextEventTitle}（${ctx.nextEventInMin}分钟后）
+- 实时天气预警：${ctx.weatherAlertOrSummary}
+- 待处理快递/待办摘要：${ctx.pendingPackagesAndTasks}
+</user_live_context>`;
+}
+
+/**
+ * Full prompt in one string.
+ *
+ * Kept for call sites that have no message-level injection (sub-agent prompts,
+ * workflow steps). Chat turns should use the two builders above instead so the
+ * volatile block is not part of the cached prefix.
+ */
+export function buildMuseSystemPrompt(overrides: Partial<MusePromptContext> = {}): string {
+  return `${buildStaticSystemPrompt(overrides)}
+
+---
+
+## Current User Context (Live Snapshot)
+${buildLiveContextBlock(overrides)}`;
 }

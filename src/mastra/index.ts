@@ -10,6 +10,7 @@ import {
   SensitiveDataFilter,
 } from '@mastra/observability';
 
+import { intentRouterAgent } from './agents/intent-router.js';
 import { museAgent } from './agents/muse-agent.js';
 import {
   androidSubAgent,
@@ -24,6 +25,8 @@ export const mastra = new Mastra({
   workflows: { weatherWorkflow },
   agents: {
     museAgent,
+    // Memory-free classifier used by the intent router; see intent-router.ts.
+    intentRouterAgent,
     weatherAgent,
     // Specialist lanes used by dispatch_parallel_plan.
     researchSubAgent,

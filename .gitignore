@@ -32,6 +32,10 @@ dist/
 mastra.db*
 mastra.duckdb*
 knowledge.db*
+# Business database (DATABASE_URL default) and any stray copy under src/
+muse.db*
+src/mastra/public/
+.muse/
 
 # misc
 .DS_Store

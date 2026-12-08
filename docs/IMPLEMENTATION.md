@@ -179,3 +179,91 @@ skill crystallization 3 identical traces -> /出差前准备与报销建表, pro
 migration safety    2 pre-existing ideas rows survived the Drizzle switch
 prior suites        ws / hitl / proactive smoke: PASS (re-run after migration)
 ```
+
+---
+
+# Round 3: cache, routing, write amplification
+
+## Prompt caching (KV-cache) split
+
+`systemPrompt.ts` now exports three functions:
+
+- `buildStaticSystemPrompt` — identity, safety, UI rules, memory block and goals.
+  Contains **no** volatile field, so two turns with different battery/time/steps
+  produce byte-identical text (verified: 2623 chars, equal across snapshots).
+- `buildLiveContextBlock` — the `<user_live_context>` block only.
+- `buildMuseSystemPrompt` — the old single-string form, kept for sub-agents and
+  workflow steps that have no message-level injection.
+
+`chatStream` passes the live block through `options.context`, so it lands right
+before the user turn instead of inside the cached prefix.
+
+## Memory
+
+- `new Memory()` replaced with Observational Memory enabled
+  (`observation.messageTokens: 30_000`, `reflection.observationTokens: 40_000`)
+  plus `messageHistory.maxTokens: 12_000` to bound replay.
+- `activeGoals` is now read from the goals table via `services/goalContext.ts`
+  (title, progress, step count, next step, schedule). Previously it was declared
+  and never assigned, so the prompt always claimed there were no goals.
+- `MemoryInputFilter` no longer exists in this Mastra version. Its intent is
+  implemented directly: `services/toolResultClearing.ts` folds tool results
+  older than two rounds into a placeholder and truncates results over
+  `TOOL_RESULT_CHAR_CAP` (8k), spilling the full body to the sandbox through
+  `services/toolResultSpill.ts`.
+
+## Intent routing
+
+- `MASTRA_ROUTER_MODEL` and `MASTRA_HEAVY_MODEL` added.
+- `services/intentRouter.ts` classifies each turn into
+  fast / standard / heavy / android and picks the model per tier; the run
+  registry then uses the matching step/timeout/token caps.
+- Classification uses a dedicated `intentRouterAgent` with **no memory and no
+  tools**. Routing through `museAgent` broke once OM required a threadId — every
+  call threw and silently fell back to `standard`.
+- No keyword heuristics: they misfired on real input ("帮我查一下今天天气" is
+  short but needs tools). Failures fall back to `standard`, which can only cost
+  efficiency.
+- `suggestPlan` is injected as a `<plan_hint>` context block so a splittable
+  request actually reaches `dispatch_parallel_plan`.
+
+## Write amplification
+
+Text deltas are buffered in memory and flushed as one chunk every 500ms; tool
+results, card events and stream end still persist immediately (a reconnect needs
+those). Measured on a real turn: a 44-char reply produced **1** text-delta row
+and 4 total event rows, and `/resume?afterSeq=0` reassembled the exact text.
+
+## CORS
+
+`Access-Control-Expose-Headers: X-Muse-Message-Id, X-Muse-Run-Id` is set on
+streamed responses. Without it browser `fetch` reports both as null, which
+silently broke resume and the stop button in the web preview (verified via
+`curl -D` showing the header, and the stop path uses the value).
+
+## Data layer cleanup
+
+- Business DB default is now `file:./muse.db`; `KNOWLEDGE_DB_URL` is no longer
+  consulted, so `drizzle-kit` can never touch Mastra's ~60 internal tables.
+- `scripts/migrate-business-db.mjs` copies the 23 business tables from an old
+  shared `knowledge.db`. Run: `node --env-file=.env scripts/migrate-business-db.mjs`
+  (81 rows moved, 0 tables missing; `muse.db` ends with 24 business tables and
+  zero `mastra_*` ones).
+- `src/storage/schema.ts` moved to `src/db/bootstrap.ts` so table definitions
+  live in exactly one place (`src/db/schema.ts`) and nobody edits the wrong file.
+- Removed `docs/backend_mastra_implementation_plan.md`; `_1` is a strict superset
+  (it adds section 4.6, the KV-cache/OM guidance implemented above).
+
+## Verified (round 3)
+
+```
+static prefix stable   identical across time/battery/steps changes (2623 chars)
+live block separate     differs per snapshot (336 chars), injected per turn
+router (model)         你好→fast · 查天气→standard · 日程+天气→android(plan) · 调研比价做表→heavy(plan)
+goals injected          activeGoalsSummary returned the real goal + next step
+tool result clearing    1 old round collapsed, 1 oversized truncated to 8039, small kept
+batched persistence     44-char reply → 1 text-delta row, 4 events, resume rebuilds text
+CORS expose header      present on streamed response
+db split               muse.db 24 business tables, 0 mastra_* tables, 81 rows migrated
+prior suites           memory/audit, ws, hitl, proactive — ALL PASS
+```

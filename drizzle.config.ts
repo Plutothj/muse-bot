@@ -9,7 +9,7 @@ export default defineConfig({
   out: './drizzle',
   dialect: 'turso',
   dbCredentials: {
-    url: process.env.DATABASE_URL ?? process.env.EVENTS_DB_URL ?? 'file:./knowledge.db',
+    url: process.env.DATABASE_URL ?? process.env.EVENTS_DB_URL ?? 'file:./muse.db',
     authToken: process.env.DATABASE_AUTH_TOKEN,
   },
 });
