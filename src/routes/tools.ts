@@ -21,6 +21,7 @@ import {
   toGcj02,
 } from '../services/amap.js';
 import { inferPlaceTag } from '../services/placeTag.js';
+import { deletePlace, findPlace, listPlaces, savePlace } from '../storage/places.js';
 
 /**
  * Voice and search endpoints.
@@ -296,4 +297,74 @@ tools.get('/location/weather', async (c) => {
   } catch (error) {
     return c.json({ error: error instanceof Error ? error.message : '天气查询失败' }, 502);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Saved places (home / office / gym …) used by the trip planner
+// ---------------------------------------------------------------------------
+
+tools.get('/places', async (c) => c.json({ places: await listPlaces() }));
+
+/**
+ * Saves a place in two ways:
+ *  - with lat/lng, when the app already has a fix (fence capture),
+ *  - with `address` only, which is geocoded server-side.
+ *
+ * Geocoded results are stored with lower confidence so a user-confirmed
+ * coordinate is never silently replaced by a guess.
+ */
+tools.post('/places', async (c) => {
+  const body = await c.req
+    .json<{ key?: string; label?: string; lat?: number; lng?: number; address?: string }>()
+    .catch(() => ({}) as { key?: string; label?: string; lat?: number; lng?: number; address?: string });
+
+  if (!body.key || !body.label) return c.json({ error: 'key and label are required' }, 400);
+
+  if (Number.isFinite(body.lat) && Number.isFinite(body.lng)) {
+    const place = await savePlace({
+      key: body.key,
+      label: body.label,
+      lat: Number(body.lat),
+      lng: Number(body.lng),
+      address: body.address,
+      source: 'user',
+    });
+    return c.json(place, 201);
+  }
+
+  if (!body.address) {
+    return c.json({ error: 'provide lat/lng or an address to geocode' }, 400);
+  }
+  if (!amapEnabled) return c.json({ error: '高德未配置：无法解析地址' }, 503);
+
+  const resolved = await geocodeAddress(body.address);
+  if (!resolved) return c.json({ error: `找不到地址：${body.address}` }, 404);
+
+  const place = await savePlace({
+    key: body.key,
+    label: body.label,
+    lat: resolved.lat,
+    lng: resolved.lng,
+    address: resolved.address,
+    source: 'geocoded',
+  });
+  return c.json(place, 201);
+});
+
+tools.delete('/places/:key', async (c) => {
+  const removed = await deletePlace(c.req.param('key'));
+  return c.json({ removed });
+});
+
+/** Resolve a name to coordinates, for the app's own pickers. */
+tools.get('/places/resolve', async (c) => {
+  const query = (c.req.query('q') ?? '').trim();
+  if (!query) return c.json({ error: 'q is required' }, 400);
+
+  const saved = await findPlace(query);
+  if (saved) return c.json({ found: true, cached: true, place: saved });
+
+  if (!amapEnabled) return c.json({ found: false }, 200);
+  const resolved = await geocodeAddress(query);
+  return c.json({ found: Boolean(resolved), cached: false, place: resolved });
 });

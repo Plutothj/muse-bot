@@ -12,6 +12,7 @@ import {
 
 import { intentRouterAgent } from './agents/intent-router.js';
 import { memoryExtractorAgent } from './agents/memory-extractor.js';
+import { itineraryAgent } from './agents/itinerary-agent.js';
 import { museAgent } from './agents/muse-agent.js';
 import {
   androidSubAgent,
@@ -31,6 +32,8 @@ export const mastra = new Mastra({
     // Memory-free extractor; see memory-extractor.ts (reusing museAgent failed
     // because Observational Memory requires a threadId).
     memoryExtractorAgent,
+    // Trip/commute planner; see itinerary-agent.ts.
+    itineraryAgent,
     weatherAgent,
     // Specialist lanes used by dispatch_parallel_plan.
     researchSubAgent,
