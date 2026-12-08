@@ -1,0 +1,7 @@
+onlyBuiltDependencies:
+  - esbuild
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@hono/cli@1.0.0'
+  - hono@5.0.0
