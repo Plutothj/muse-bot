@@ -5,6 +5,10 @@ import type { HonoBindings, HonoVariables } from '@mastra/hono'
 import { getObjectBytes, getSignedDownloadUrl, objectStorageEnabled, putObject } from './storage/object-store.js'
 import { ingestUploadedText } from './mastra/knowledge.js'
 import { listDevices, notifyAll, registerDevice } from './storage/events.js'
+import { getAgentStatus, updateAgentStatus } from './services/agentStatus.js'
+import { ingestContextEvents } from './services/contextIngest.js'
+import { getLiveSnapshot } from './services/liveContext.js'
+import { chatStreamHandler } from './services/chatStream.js'
 
 const app = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>()
 
@@ -26,7 +30,34 @@ const apiToken = process.env.BOT_API_TOKEN
 
 app.get('/health', (c) => c.json({ status: 'ok' }))
 
+const devOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:8081,http://localhost:19006,http://localhost:8082')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+
+app.use('*', async (c, next) => {
+  const origin = c.req.header('Origin')
+  if (origin && devOrigins.includes(origin)) {
+    c.header('Access-Control-Allow-Origin', origin)
+    c.header('Vary', 'Origin')
+    c.header('Access-Control-Allow-Credentials', 'true')
+  }
+  if (c.req.method === 'OPTIONS') {
+    c.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
+    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-AIO-API-Key')
+    c.header('Access-Control-Max-Age', '86400')
+    return c.body(null, 204)
+  }
+  return next()
+})
+
 app.use('/api/*', async (c, next) => {
+  if (!apiToken) return next()
+  if (c.req.header('Authorization') === `Bearer ${apiToken}`) return next()
+  return c.json({ error: 'Unauthorized' }, 401)
+})
+
+app.use('/v1/*', async (c, next) => {
   if (!apiToken) return next()
   if (c.req.header('Authorization') === `Bearer ${apiToken}`) return next()
   return c.json({ error: 'Unauthorized' }, 401)
@@ -205,6 +236,29 @@ app.get('/devices', async (c) => {
 
 app.post('/notifications/test', async (c) => {
   return c.json(await notifyAll('Muse 测试通知', '主动通知链路已打通。', { source: 'test' }))
+})
+
+app.get('/v1/agent/status', (c) => c.json(getAgentStatus()))
+
+app.post('/v1/context/events', async (c) => {
+  const body = await c.req.json<{ events?: unknown[] }>()
+  const events = Array.isArray(body.events) ? body.events : []
+  const result = await ingestContextEvents(events as never)
+  return c.json({ ok: true, ...result })
+})
+
+app.get('/v1/context/snapshot', (c) => c.json(getLiveSnapshot() ?? {}))
+
+app.post('/v1/chat/stream', chatStreamHandler)
+
+app.post('/v1/agent/status', async (c) => {
+  const body = await c.req.json<{
+    state?: 'idle' | 'thinking' | 'working' | 'waiting_approval'
+    statusText?: string
+    activeTaskCount?: number
+    pendingApprovalCount?: number
+  }>()
+  return c.json(updateAgentStatus(body))
 })
 
 export default app
