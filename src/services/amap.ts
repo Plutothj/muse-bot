@@ -70,7 +70,25 @@ export function toGcj02(lat: number, lng: number): { lat: number; lng: number } 
 
 type AmapEnvelope = { status?: string; info?: string; infocode?: string };
 
-async function request<T extends AmapEnvelope>(
+/**
+ * Serializes and retries Amap calls.
+ *
+ * The free tier rejects concurrent requests with CUQPS_HAS_EXCEEDED_THE_LIMIT.
+ * A place picker firing per keystroke and an itinerary computing three legs at
+ * once both exceed it, so calls go through a single queue with a short backoff
+ * instead of failing the user's request.
+ */
+let queue: Promise<unknown> = Promise.resolve();
+const MIN_INTERVAL_MS = Number(process.env.AMAP_MIN_INTERVAL_MS ?? 120);
+let lastCallAt = 0;
+
+async function throttle(): Promise<void> {
+  const wait = Math.max(0, lastCallAt + MIN_INTERVAL_MS - Date.now());
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  lastCallAt = Date.now();
+}
+
+async function requestOnce<T extends AmapEnvelope>(
   path: string,
   params: Record<string, string | number | undefined>,
 ): Promise<T> {
@@ -89,10 +107,48 @@ async function request<T extends AmapEnvelope>(
   const payload = (await response.json()) as T;
   // Amap returns HTTP 200 with status "0" on failure; the message is in `info`.
   if (String(payload.status) !== '1') {
-    throw new Error(`Amap ${payload.infocode ?? ''} ${payload.info ?? 'request failed'}`);
+    const code = String(payload.infocode ?? '');
+    const error = new Error(`Amap ${code} ${payload.info ?? 'request failed'}`);
+    // Personal-tier keys allow only a few queries per second. Callers that
+    // fan out (a picker firing per keystroke, a planner computing three legs)
+    // hit this constantly, so mark it retryable.
+    (error as Error & { retryable?: boolean }).retryable =
+      code === '10021' || /CUQPS|QPS/i.test(String(payload.info ?? ''));
+    throw error;
   }
   return payload;
 }
+/**
+ * Public entry: queues the call and retries on QPS rejection.
+ *
+ * Amap's free tier allows only a couple of requests per second, and both the
+ * place picker (one query per keystroke burst) and the itinerary planner (one
+ * per leg) exceed that. Failing the user's action on a 429 would be wrong when
+ * waiting 150ms fixes it.
+ */
+async function request<T extends AmapEnvelope>(
+  path: string,
+  params: Record<string, string | number | undefined>,
+): Promise<T> {
+  const run = queue.then(async () => {
+    await throttle();
+    try {
+      return await requestOnce<T>(path, params);
+    } catch (error) {
+      if (!(error as { retryable?: boolean }).retryable) throw error;
+      // One retry after a longer pause: QPS windows are short, and a second
+      // failure should surface rather than loop.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await throttle();
+      return requestOnce<T>(path, params);
+    }
+  });
+
+  // Keep the chain alive even when this call rejects.
+  queue = run.catch(() => undefined);
+  return run;
+}
+
 
 /** Small TTL cache: coordinates repeat constantly and quotas are metered. */
 const cache = new Map<string, { at: number; value: unknown }>();
@@ -446,5 +502,66 @@ export async function geocodeAddress(address: string): Promise<ResolvedPlace | n
       lat: loc.lat,
       lng: loc.lng,
     };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Place suggestion (map-free picker)
+// ---------------------------------------------------------------------------
+
+export type PlaceCandidate = {
+  id: string;
+  name: string;
+  address: string;
+  district: string;
+  lat: number;
+  lng: number;
+  type: string;
+};
+
+/**
+ * Returns several plausible matches for a typed query.
+ *
+ * Used instead of an embedded map: the user types "望京SOHO", picks from a short
+ * list, and the app stores a coordinate. This avoids shipping a JS API key and
+ * its security code inside the APK, which is the one thing a map widget would
+ * force us to do.
+ */
+export async function suggestPlaces(input: {
+  query: string;
+  city?: string;
+  limit?: number;
+}): Promise<PlaceCandidate[]> {
+  const query = input.query.trim();
+  if (!query) return [];
+
+  return cached(`suggest:${query}:${input.city ?? ''}`, 10 * 60_000, async () => {
+    const payload = await request<PlaceResponse>('/v3/place/text', {
+      keywords: query,
+      city: input.city,
+      // Keep results in the named city when one is supplied, otherwise a search
+      // for "机场" returns every airport in the country.
+      citylimit: input.city ? 'true' : undefined,
+      offset: Math.min(Math.max(input.limit ?? 6, 1), 20),
+      page: 1,
+      extensions: 'base',
+    });
+
+    const results: PlaceCandidate[] = [];
+    for (const poi of payload.pois ?? []) {
+      const loc = locOf(poi.location);
+      if (!loc) continue;
+      const address = Array.isArray(poi.address) ? '' : String(poi.address ?? '');
+      results.push({
+        id: String(poi.id ?? ''),
+        name: String(poi.name ?? ''),
+        address,
+        district: '',
+        lat: loc.lat,
+        lng: loc.lng,
+        type: String(poi.type ?? ''),
+      });
+    }
+    return results;
   });
 }

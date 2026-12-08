@@ -22,6 +22,7 @@ import {
 } from '../services/amap.js';
 import { inferPlaceTag } from '../services/placeTag.js';
 import { deletePlace, findPlace, listPlaces, savePlace } from '../storage/places.js';
+import { suggestPlaces } from '../services/amap.js';
 
 /**
  * Voice and search endpoints.
@@ -354,6 +355,30 @@ tools.post('/places', async (c) => {
 tools.delete('/places/:key', async (c) => {
   const removed = await deletePlace(c.req.param('key'));
   return c.json({ removed });
+});
+
+/**
+ * Typed-ahead place suggestions for the picker.
+ *
+ * Several matches, not one: "望京SOHO" / "望京 SOHO 塔 1" / "望京SOHO T2" are all
+ * plausible, and picking the wrong one puts the commute plan hundreds of metres
+ * off. Letting the user choose beats guessing.
+ */
+tools.get('/places/suggest', async (c) => {
+  if (!amapEnabled) return c.json({ error: '高德未配置：需要 AMAP_WEB_KEY' }, 503);
+  const q = (c.req.query('q') ?? '').trim();
+  if (!q) return c.json({ results: [] });
+
+  try {
+    const results = await suggestPlaces({
+      query: q,
+      city: c.req.query('city'),
+      limit: Number(c.req.query('limit') ?? 6),
+    });
+    return c.json({ results });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '搜索失败' }, 502);
+  }
 });
 
 /** Resolve a name to coordinates, for the app's own pickers. */
