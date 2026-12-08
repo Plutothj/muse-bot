@@ -8,6 +8,7 @@ import { buildStaticSystemPrompt, type MusePromptContext } from '../prompts/syst
 import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
 import { deviceTools } from '../tools/deviceTools.js';
+import { webSearchTool } from '../tools/deepseek-search.js';
 import { uiTools } from '../tools/uiTools.js';
 
 /**
@@ -93,6 +94,10 @@ export const museAgent = new Agent({
     ...(await getAioSandboxTools()),
     ...uiTools,
     ...deviceTools,
+    // DeepSeek web search: the only way the agent sees anything newer than its
+    // training data. Always mounted; the tool returns an honest
+    // "not configured" note when no key is set rather than hallucinating.
+    web_search: webSearchTool,
   },
   knowledge: personalKnowledge,
   scopes: [PERSONAL_SCOPE],

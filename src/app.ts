@@ -15,6 +15,7 @@ import spaces from './routes/spaces.js'
 import workflows from './routes/workflows.js'
 import memory from './routes/memory.js'
 import skills from './routes/skills.js'
+import tools from './routes/tools.js'
 import runtime from './routes/runtime.js'
 import { createDeviceUpgrade } from './ws/routes.js'
 import { listConnectedDevices, primaryDeviceId } from './ws/deviceHub.js'
@@ -293,6 +294,7 @@ app.route('/v1', spaces)
 app.route('/v1', workflows)
 app.route('/v1/memory', memory)
 app.route('/v1/skills', skills)
+app.route('/v1', tools)
 // Run control, usage budget and the audit/undo console share one router.
 app.route('/v1', runtime)
 
