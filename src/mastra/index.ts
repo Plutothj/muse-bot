@@ -1,7 +1,7 @@
 import { Mastra } from '@mastra/core/mastra';
 import { PinoLogger } from '@mastra/loggers';
 import { LibSQLStore } from '@mastra/libsql';
-import { DuckDBStore } from '@mastra/duckdb';
+import { createObservabilityStore } from './observability-store.js';
 import { MastraCompositeStore } from '@mastra/core/storage';
 import {
   Observability,
@@ -44,11 +44,9 @@ export const mastra = new Mastra({
       authToken: process.env.TURSO_AUTH_TOKEN,
     }),
     domains: {
-      // DuckDB takes an exclusive file lock, so a second process (test run,
-      // second dev server) must point at its own path.
-      observability: await new DuckDBStore({
-        path: process.env.MASTRA_DUCKDB_PATH ?? 'mastra.duckdb',
-      }).getStore('observability'),
+      // Falls back to in-memory when another process holds DuckDB's exclusive
+      // lock. Telemetry must never be able to fail a chat request.
+      observability: (await createObservabilityStore()).store,
     },
   }),
   logger: new PinoLogger({
