@@ -24,10 +24,14 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# build
+dist/
+
 # mastra
 .mastra/
 mastra.db*
 mastra.duckdb*
+knowledge.db*
 
 # misc
 .DS_Store

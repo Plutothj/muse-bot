@@ -1,0 +1,9 @@
+node_modules
+dist
+.mastra
+.git
+.env
+*.db
+*.db-*
+*.duckdb*
+*.log
