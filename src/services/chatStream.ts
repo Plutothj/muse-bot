@@ -309,6 +309,12 @@ export async function chatStreamHandler(c: Context) {
           maxSteps: limits.maxSteps,
           model: route.model,
           abortSignal: run.controller.signal,
+          // The last step must produce prose, not another tool call. Writing
+          // tasks (作文/文案) used to burn every step on sandbox calls and end
+          // with an empty text bubble; forcing toolChoice none guarantees the
+          // final turn is an answer.
+          prepareStep: ({ stepNumber }: { stepNumber: number }) =>
+            stepNumber >= limits.maxSteps - 1 ? { toolChoice: 'none' as const } : undefined,
           // The volatile device snapshot rides in as the message immediately
           // before the user turn. Putting it in the system prompt would
           // invalidate the cached prefix on every battery tick.
