@@ -9,6 +9,7 @@ import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { webSearchTool } from '../tools/deepseek-search.js';
+import { locationTools } from '../tools/locationTools.js';
 import { uiTools } from '../tools/uiTools.js';
 
 /**
@@ -98,6 +99,8 @@ export const museAgent = new Agent({
     // training data. Always mounted; the tool returns an honest
     // "not configured" note when no key is set rather than hallucinating.
     web_search: webSearchTool,
+    // Location & local life (Amap): reverse geocode, nearby POI, routes, weather.
+    ...locationTools,
   },
   knowledge: personalKnowledge,
   scopes: [PERSONAL_SCOPE],

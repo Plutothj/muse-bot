@@ -10,6 +10,17 @@ import {
   type TtsVoice,
 } from '../services/deepseekTts.js';
 import { deepseekSearch, deepseekSearchEnabled } from '../mastra/tools/deepseek-search.js';
+import {
+  AMAP_TYPES,
+  amapEnabled,
+  estimateRoute,
+  geocodeAddress,
+  getLocalWeather,
+  reverseGeocode,
+  searchNearby,
+  toGcj02,
+} from '../services/amap.js';
+import { inferPlaceTag } from '../services/placeTag.js';
 
 /**
  * Voice and search endpoints.
@@ -29,6 +40,7 @@ tools.get('/capabilities', (c) =>
     search: deepseekSearchEnabled,
     asr: deepseekSearchEnabled,
     tts: deepseekTtsEnabled,
+    amap: amapEnabled,
     ttsMaxChars: TTS_MAX_CHARS,
     voices: ['stella', 'tide'],
   }),
@@ -164,3 +176,124 @@ tools.get('/web-search', async (c) => {
 });
 
 export default tools;
+
+// ---------------------------------------------------------------------------
+// Amap: location resolution, nearby search, routing, weather
+// ---------------------------------------------------------------------------
+
+function parseCoord(latText?: string, lngText?: string): { lat: number; lng: number } | null {
+  const lat = Number(latText);
+  const lng = Number(lngText);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat === 0 && lng === 0) return null;
+  return { lat, lng };
+}
+
+/**
+ * Resolves a coordinate into an address plus a semantic place tag.
+ *
+ * This is the call the phone makes after every meaningful location change; the
+ * result feeds `snapshot.location` so the proactive gate has something real to
+ * reason about instead of `placeTag: 'unknown'`.
+ */
+tools.get('/location/resolve', async (c) => {
+  if (!amapEnabled) return c.json({ error: '高德未配置：需要设置 AMAP_WEB_KEY' }, 503);
+
+  const raw = parseCoord(c.req.query('lat'), c.req.query('lng'));
+  if (!raw) return c.json({ error: 'lat and lng are required' }, 400);
+
+  // expo-location returns WGS-84 on Android and GCJ-02 on iOS. `crs=wgs84`
+  // tells this endpoint the caller is aware and wants the conversion applied.
+  const coord = c.req.query('crs') === 'wgs84' ? toGcj02(raw.lat, raw.lng) : raw;
+
+  try {
+    const place = await reverseGeocode({ lat: coord.lat, lng: coord.lng });
+    if (!place) return c.json({ found: false }, 200);
+
+    const tag = await inferPlaceTag({
+      lat: coord.lat,
+      lng: coord.lng,
+      poiType: place.poiType,
+      poiName: place.poiName,
+    });
+
+    return c.json({
+      found: true,
+      address: place.address,
+      city: place.city,
+      district: place.district,
+      poiName: place.poiName,
+      adcode: place.adcode,
+      placeTag: tag.tag,
+      tagReason: tag.reason,
+      coord,
+    });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '解析失败' }, 502);
+  }
+});
+
+/** Nearby places by keyword or Amap category code. */
+tools.get('/location/nearby', async (c) => {
+  if (!amapEnabled) return c.json({ error: '高德未配置：需要设置 AMAP_WEB_KEY' }, 503);
+
+  const raw = parseCoord(c.req.query('lat'), c.req.query('lng'));
+  if (!raw) return c.json({ error: 'lat and lng are required' }, 400);
+  const coord = c.req.query('crs') === 'wgs84' ? toGcj02(raw.lat, raw.lng) : raw;
+
+  const category = c.req.query('category') as keyof typeof AMAP_TYPES | undefined;
+  const keywords = c.req.query('q');
+  if (!keywords && !category) return c.json({ error: 'q or category is required' }, 400);
+
+  try {
+    const results = await searchNearby({
+      lat: coord.lat,
+      lng: coord.lng,
+      keywords,
+      types: category && category in AMAP_TYPES ? AMAP_TYPES[category] : undefined,
+      radius: Number(c.req.query('radius') ?? 2000),
+      limit: Number(c.req.query('limit') ?? 10),
+    });
+    return c.json({ results });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '搜索失败' }, 502);
+  }
+});
+
+/** Route estimate from a coordinate to an address or place name. */
+tools.get('/location/route', async (c) => {
+  if (!amapEnabled) return c.json({ error: '高德未配置：需要设置 AMAP_WEB_KEY' }, 503);
+
+  const raw = parseCoord(c.req.query('lat'), c.req.query('lng'));
+  const destination = (c.req.query('to') ?? '').trim();
+  if (!raw || !destination) return c.json({ error: 'lat, lng and to are required' }, 400);
+  const coord = c.req.query('crs') === 'wgs84' ? toGcj02(raw.lat, raw.lng) : raw;
+
+  try {
+    const target = await geocodeAddress(destination);
+    if (!target) return c.json({ found: false, error: '找不到该地点' }, 200);
+    const route = await estimateRoute({
+      from: coord,
+      to: { lat: target.lat, lng: target.lng },
+      mode: c.req.query('mode') === 'walking' ? 'walking' : 'driving',
+    });
+    return c.json({ found: Boolean(route), target, route });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '路线规划失败' }, 502);
+  }
+});
+
+/** Local weather by adcode or city name. */
+tools.get('/location/weather', async (c) => {
+  if (!amapEnabled) return c.json({ error: '高德未配置：需要设置 AMAP_WEB_KEY' }, 503);
+  try {
+    const weather = await getLocalWeather({
+      adcode: c.req.query('adcode'),
+      city: c.req.query('city'),
+    });
+    if (!weather) return c.json({ found: false }, 200);
+    return c.json({ found: true, weather });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '天气查询失败' }, 502);
+  }
+});
