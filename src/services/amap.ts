@@ -12,7 +12,13 @@
  */
 
 const AMAP_BASE = process.env.AMAP_BASE_URL ?? 'https://restapi.amap.com';
-const apiKey = process.env.AMAP_WEB_KEY ?? process.env.AMAP_KEY ?? '';
+// Accept the common naming variants: AMAP_WEB_KEY (documented), AMAP_KEY, and
+// GAODE_AMAP_API_KEY (what the console calls it). Same value, different names.
+const apiKey =
+  process.env.AMAP_WEB_KEY ??
+  process.env.AMAP_KEY ??
+  process.env.GAODE_AMAP_API_KEY ??
+  '';
 
 export const amapEnabled = Boolean(apiKey);
 
