@@ -6,6 +6,8 @@ import {
   deleteThread,
   getMessage,
   listApprovals,
+  getArtifact,
+  getArtifactRow,
   listArtifacts,
   listFeed,
   listGoals,
@@ -25,6 +27,8 @@ import {
 } from '../storage/spaces.js';
 import { getApproval } from '../storage/spaces.js';
 import { settleApproval } from '../services/approvalBroker.js';
+import { recordAction } from '../services/rollbackEngine.js';
+import { searchAll } from '../storage/search.js';
 import { pushToClients } from '../services/serverPush.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
 import { getAgentStatus, updateAgentStatus } from '../services/agentStatus.js';
@@ -254,8 +258,62 @@ spaces.patch('/feed/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+// ---------------------------------------------------------------------------
+// Cross-space search (drawer search box)
+// ---------------------------------------------------------------------------
+
+spaces.get('/search', async (c) => {
+  const q = c.req.query('q') ?? '';
+  if (!q.trim()) return c.json({ query: '', items: [] });
+  const limit = Number(c.req.query('limit') ?? 8);
+  return c.json({ query: q, items: await searchAll({ query: q, limit }) });
+});
+
 spaces.get('/library', async (c) => {
   return c.json({ items: await listArtifacts(c.req.query('goalId')) });
+});
+
+spaces.get('/artifacts/:id', async (c) => {
+  const artifact = await getArtifact(c.req.param('id'));
+  if (!artifact) return c.json({ error: 'artifact not found' }, 404);
+  return c.json(artifact);
+});
+
+/** Writes a new body for an existing artifact and records an undo snapshot. */
+spaces.patch('/artifacts/:id', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req
+    .json<{ title?: string; summary?: string; htmlContent?: string }>()
+    .catch(() => ({}) as { title?: string; summary?: string; htmlContent?: string });
+
+  const prior = await getArtifactRow(id);
+  if (!prior) return c.json({ error: 'artifact not found' }, 404);
+
+  // Snapshot first: an edit without a before-image cannot be undone later.
+  await recordAction({
+    actionType: 'artifact_edit',
+    summary: `修改 Artifact「${prior.title}」`,
+    before: {
+      id: prior.id,
+      title: prior.title,
+      type: prior.type,
+      summary: prior.summary,
+      htmlContent: prior.htmlContent,
+      fileUrl: prior.fileUrl,
+      goalId: prior.goalId,
+    },
+  });
+
+  const updated = await upsertArtifact({
+    id,
+    title: body.title ?? prior.title,
+    type: prior.type as never,
+    summary: body.summary ?? prior.summary,
+    htmlContent: body.htmlContent ?? prior.htmlContent ?? undefined,
+    fileUrl: prior.fileUrl ?? undefined,
+    goalId: prior.goalId ?? undefined,
+  });
+  return c.json(updated);
 });
 
 spaces.post('/artifacts', async (c) => {
