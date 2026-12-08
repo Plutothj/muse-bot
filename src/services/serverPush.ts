@@ -1,4 +1,5 @@
 import type { LiveContextSnapshot } from '../types/context.js';
+import type { AgentStatusSnapshot } from './agentStatus.js';
 
 /**
  * Push channel abstraction shared by the WS hub and the proactive engine.
@@ -12,6 +13,7 @@ export type ServerPushEvent =
   | { type: 'approval_resolved'; approvalId: string; status: 'approved' | 'rejected' }
   | { type: 'context_snapshot'; snapshot: Partial<LiveContextSnapshot> }
   | { type: 'progress'; threadId: string; text: string }
+  | { type: 'agent_status'; status: AgentStatusSnapshot }
   | { type: 'workflow_run'; workflowId: string; runId: string; status: string; logs?: unknown[] };
 
 type Pusher = (event: ServerPushEvent) => number;

@@ -26,12 +26,12 @@ import {
   upsertIdea,
 } from '../storage/spaces.js';
 import { getApproval } from '../storage/spaces.js';
-import { settleApproval } from '../services/approvalBroker.js';
+import { pendingApprovalCount, settleApproval } from '../services/approvalBroker.js';
 import { recordAction } from '../services/rollbackEngine.js';
 import { searchAll } from '../storage/search.js';
 import { pushToClients } from '../services/serverPush.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
-import { getAgentStatus, updateAgentStatus } from '../services/agentStatus.js';
+import { setPendingApprovalCount } from '../services/agentStatus.js';
 import { readProactivity, writeProactivity } from '../services/proactiveSettings.js';
 
 const spaces = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
@@ -136,11 +136,8 @@ spaces.post('/approvals/:id/resolve', async (c) => {
   const resumed = settleApproval(id, body.status, scope);
 
   pushToClients({ type: 'approval_resolved', approvalId: id, status: body.status });
-  updateAgentStatus({
-    pendingApprovalCount: Math.max(0, getAgentStatus().pendingApprovalCount - 1),
-    state: getAgentStatus().pendingApprovalCount <= 1 ? 'working' : 'waiting_approval',
-    statusText: body.status === 'approved' ? '已批准，继续执行' : '已拒绝该操作',
-  });
+  // Recomputed from the broker so concurrent approvals keep the header correct.
+  setPendingApprovalCount(pendingApprovalCount());
   if (approval.threadId) {
     pushToClients({
       type: 'thread_message',

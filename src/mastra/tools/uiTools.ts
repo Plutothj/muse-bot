@@ -9,9 +9,13 @@ import {
   upsertGoal,
   upsertIdea,
 } from '../../storage/spaces.js';
-import { newApprovalId, waitForApproval } from '../../services/approvalBroker.js';
+import {
+  newApprovalId,
+  pendingApprovalCount,
+  waitForApproval,
+} from '../../services/approvalBroker.js';
 import { pushToClients } from '../../services/serverPush.js';
-import { updateAgentStatus } from '../../services/agentStatus.js';
+import { getAgentStatus, setPendingApprovalCount } from '../../services/agentStatus.js';
 import { notifyAll } from '../../storage/events.js';
 import { publishParallelPlan, planFromInput } from '../../services/parallelPlan.js';
 import { createWorkflowFromProposal } from '../../services/workflowRunner.js';
@@ -98,11 +102,8 @@ export const requestUserApproval = createTool({
       },
     });
 
-    updateAgentStatus({
-      state: 'waiting_approval',
-      statusText: '等待你的批准',
-      pendingApprovalCount: 1,
-    });
+    // Count this card (the broker entry is registered below, after the push).
+    setPendingApprovalCount(getAgentStatus().pendingApprovalCount + 1);
 
     pushToClients({
       type: 'approval_request',
@@ -131,11 +132,9 @@ export const requestUserApproval = createTool({
     const decision = await waitForApproval(approvalId);
 
     const approved = decision.status === 'approved';
-    updateAgentStatus({
-      state: approved ? 'working' : 'idle',
-      statusText: approved ? '已批准，继续执行' : '操作已取消',
-      pendingApprovalCount: 0,
-    });
+    // The broker drops the entry before resolving, so this is the remaining
+    // count — another card may still be waiting.
+    setPendingApprovalCount(pendingApprovalCount());
 
     return {
       approved,

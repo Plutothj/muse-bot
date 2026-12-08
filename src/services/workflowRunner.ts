@@ -18,6 +18,7 @@ import type {
   WorkflowTrigger,
 } from '../types/spaces.js';
 import { pushToClients } from './serverPush.js';
+import { beginBackgroundTask, endBackgroundTask } from './agentStatus.js';
 import { upsertFeed } from '../storage/spaces.js';
 import { bumpWorkflowOutcome } from '../storage/workflows.js';
 
@@ -113,6 +114,9 @@ export async function runWorkflow(input: {
     { at: startedAt, message: `触发方式：${input.reason ?? 'manual'}`, level: 'info' },
   ];
   let status: WorkflowStatus = 'running';
+
+  // Surfaces the automation in the header as 后台任务 · <name> while it runs.
+  beginBackgroundTask(runId, `自动化「${workflow.name}」`);
 
   const emit = () =>
     pushToClients({
@@ -220,6 +224,7 @@ export async function runWorkflow(input: {
     finishedAt,
   });
   emit();
+  endBackgroundTask(runId);
 
   return {
     id: runId,

@@ -4,7 +4,7 @@ import { createUIMessageStream, createUIMessageStreamResponse } from 'ai';
 
 import { getLiveSnapshot } from './liveContext.js';
 import { buildLiveContextBlock } from '../mastra/prompts/systemPrompt.js';
-import { getAgentStatus, updateAgentStatus } from './agentStatus.js';
+import { beginChatTask, endChatTask, setChatTaskPhase } from './agentStatus.js';
 import {
   appendMessageChunk,
   createMessage,
@@ -248,11 +248,9 @@ export async function chatStreamHandler(c: Context) {
     status: 'streaming',
   });
   await touchThread(threadId, 'running');
-  updateAgentStatus({
-    state: 'working',
-    statusText: '思考中…',
-    activeTaskCount: getAgentStatus().activeTaskCount + 1,
-  });
+  // Model is reasoning until the first tool call lands; `thinking` and
+  // `working` stay distinct so the header dot can tell them apart.
+  beginChatTask();
 
   let seq = 0;
   let persistQueue: Promise<void> = Promise.resolve();
@@ -406,6 +404,21 @@ export async function chatStreamHandler(c: Context) {
               continue;
             }
 
+            // Tool activity switches the headline from 思考中 to the concrete
+            // step, which is what a running background task should read as.
+            const progress = part as {
+              type?: string;
+              data?: { status?: string; label?: string };
+            };
+            if (progress.type === 'data-tool-progress') {
+              if (progress.data?.status === 'running') {
+                setChatTaskPhase('working', progress.data.label ?? '正在处理…');
+              } else if (progress.data?.status === 'done' || progress.data?.status === 'error') {
+                // Back to reasoning: the model folds the result in.
+                setChatTaskPhase('thinking', '思考中…');
+              }
+            }
+
             // Cards and tool events are resumable checkpoints: flush any text
             // first so a replay never shows a card before its preceding prose.
             if (part.type !== 'error') {
@@ -471,12 +484,9 @@ export async function chatStreamHandler(c: Context) {
         finishRun(run.runId);
         releaseGuard(run.runId);
 
-        const status = getAgentStatus();
-        updateAgentStatus({
-          state: status.pendingApprovalCount > 0 ? 'waiting_approval' : 'idle',
-          statusText: status.pendingApprovalCount > 0 ? '等待你的批准' : '在线 · 随时待命',
-          activeTaskCount: Math.max(0, status.activeTaskCount - 1),
-        });
+        // Recomputed from every live source: this turn may end while a workflow
+        // or another thread is still running.
+        endChatTask();
       }
     },
     onError: (error) => (error instanceof Error ? error.message : 'agent failed'),
