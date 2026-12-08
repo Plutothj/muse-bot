@@ -120,7 +120,13 @@ async function nightlyMemoryTidy(): Promise<void> {
     // candidate skills, both of which run after the summary is produced.
     await rebuildMemoryMirrors();
     const crystal = await crystallizeSkills();
-    console.log(`[cron] nightly memory tidy done (new skill candidates: ${crystal.created})`);
+    // Mark undo entries past their window so the activity console stops
+    // offering a button that can only fail.
+    const { expireStaleAudits } = await import('./rollbackEngine.js');
+    const expired = await expireStaleAudits();
+    console.log(
+      `[cron] nightly memory tidy done (new skill candidates: ${crystal.created}, expired audits: ${expired})`,
+    );
   } catch (error) {
     console.warn('[cron] nightly memory tidy failed', error);
   }
@@ -128,6 +134,30 @@ async function nightlyMemoryTidy(): Promise<void> {
 
 export function latestMemorySummary(): string {
   return memoryCache;
+}
+
+/**
+ * Minimum interval a user workflow may run at (spec §1 防线 4). A `* * * * *`
+ * automation would fire every minute all day and burn the budget, so anything
+ * faster than 15 minutes is rejected at enable time.
+ */
+export const MIN_WORKFLOW_INTERVAL_MINUTES = 15;
+
+/**
+ * Validates a cron expression and reports the gap between consecutive runs.
+ * `null` means the expression cannot be parsed at all.
+ */
+export function inspectCronExpression(expr: string): { intervalMinutes: number } | null {
+  if (!expr.trim()) return null;
+  try {
+    const probe = new Cron(expr, { paused: true });
+    const runs = probe.nextRuns(2) as Date[];
+    probe.stop();
+    if (runs.length < 2 || !runs[0] || !runs[1]) return null;
+    return { intervalMinutes: (runs[1].getTime() - runs[0].getTime()) / 60_000 };
+  } catch {
+    return null;
+  }
 }
 
 /** Re-registers one cron job per enabled workflow. Safe to call repeatedly. */

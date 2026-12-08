@@ -482,6 +482,12 @@ export async function listGoals(): Promise<GoalRecord[]> {
   return rows.map(toGoal);
 }
 
+/** Single goal row, used when an edit needs the pre-change snapshot. */
+export async function getGoalRow(id: string): Promise<GoalRecord | null> {
+  const rows = await db.select().from(goals).where(eq(goals.id, id));
+  return rows[0] ? toGoal(rows[0]) : null;
+}
+
 export async function patchGoal(
   id: string,
   patch: Partial<Pick<GoalRecord, 'title' | 'progress' | 'status' | 'scheduleLabel' | 'steps'>>,

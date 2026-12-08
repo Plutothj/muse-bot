@@ -5,6 +5,8 @@ import { abortRun, abortThreadRuns, activeRunCount, getRun, listActiveRuns } fro
 import { isBackgroundBudgetPaused, readUsage } from '../services/tokenBudget.js';
 import { listRecentEvents } from '../storage/events.js';
 import { listAuditLogs, rollbackAction } from '../services/rollbackEngine.js';
+import { createMessage } from '../storage/spaces.js';
+import { pushToClients } from '../services/serverPush.js';
 
 const runtime = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
 
@@ -36,6 +38,57 @@ runtime.post('/runs/:runId/abort', (c) => {
 runtime.post('/threads/:threadId/abort', (c) => {
   const aborted = abortThreadRuns(c.req.param('threadId'), 'USER_ABORTED');
   return c.json({ aborted });
+});
+
+/**
+ * A2UI action callback.
+ *
+ * An interactive card (expense tracker, checklist) posts the button/surface
+ * action here. The interaction is written into the thread as a user turn so the
+ * agent sees what happened and can respond in the same conversation, and it is
+ * echoed to every client so the card re-renders with the new state.
+ */
+runtime.post('/a2ui/actions', async (c) => {
+  const body = await c.req
+    .json<{
+      threadId?: string;
+      surfaceId?: string;
+      actionName?: string;
+      context?: Record<string, unknown>;
+    }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  const actionName = String(body.actionName ?? '').trim();
+  if (!actionName) return c.json({ error: 'actionName is required' }, 400);
+
+  const threadId = String(body.threadId ?? 'main');
+  const surfaceId = body.surfaceId ? String(body.surfaceId) : undefined;
+  const context = (body.context ?? {}) as Record<string, unknown>;
+
+  // The agent reads this as the newest user message; spelling out the action and
+  // its payload means the model does not have to guess what was tapped.
+  const summary = [`[卡片操作] ${actionName}`, surfaceId ? `surface: ${surfaceId}` : '', JSON.stringify(context)]
+    .filter(Boolean)
+    .join('\n');
+
+  const messageId = `a2ui-action-${crypto.randomUUID()}`;
+  await createMessage({
+    id: messageId,
+    threadId,
+    role: 'user',
+    parts: [{ type: 'text', text: summary }],
+    status: 'done',
+  });
+
+  pushToClients({
+    type: 'thread_message',
+    threadId,
+    messageId,
+    parts: [{ type: 'data-a2ui-action', data: { surfaceId, actionName, context } }],
+    createdAt: new Date().toISOString(),
+  });
+
+  return c.json({ ok: true, messageId, threadId, surfaceId, actionName });
 });
 
 // ---------------------------------------------------------------------------

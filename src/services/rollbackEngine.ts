@@ -1,7 +1,7 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, lt } from 'drizzle-orm';
 
 import { db } from '../db/index.js';
-import { actionAuditLog } from '../db/schema.js';
+import { actionAuditLog, feedEditions, goals } from '../db/schema.js';
 import type { AuditLogEntry, AuditActionType, RollbackResult } from '../types/audit.js';
 import { getArtifactRow, removeArtifact, upsertArtifact } from '../storage/spaces.js';
 import { getFact, restoreFact } from '../storage/memory.js';
@@ -106,6 +106,41 @@ export async function getAuditLog(id: string): Promise<AuditLogEntry | null> {
   };
 }
 
+/** Restores a goal's checklist to a recorded snapshot and recomputes progress. */
+async function restoreGoalSteps(
+  goalId: string,
+  steps: Array<{ id: string; done: boolean }>,
+): Promise<void> {
+  const rows = await db.select().from(goals).where(eq(goals.id, goalId));
+  const row = rows[0];
+  if (!row) throw new Error('目标不存在，可能已被删除');
+  const doneFlags = new Map(steps.map((step) => [step.id, step.done]));
+  const nextSteps = row.steps.map((step) => ({
+    ...step,
+    done: doneFlags.get(step.id) ?? step.done,
+  }));
+  const done = nextSteps.filter((step) => step.done).length;
+  const progress = nextSteps.length === 0 ? row.progress : Math.round((done / nextSteps.length) * 100);
+  await db
+    .update(goals)
+    .set({ steps: nextSteps, progress, updatedAt: new Date().toISOString() })
+    .where(eq(goals.id, goalId));
+}
+
+/**
+ * Removes a row written through an append-only audit action.
+ *
+ * Feed editions have their own table; expense tags are not persisted yet, so the
+ * clean failure is honest instead of silently "succeeding".
+ */
+async function removeTaggedRecord(actionType: AuditActionType, id: string): Promise<void> {
+  if (actionType === 'feed_write') {
+    await db.delete(feedEditions).where(eq(feedEditions.id, id));
+    return;
+  }
+  throw new Error('该记录尚未持久化，无法撤销');
+}
+
 /** Per-action undo implementations. Throwing surfaces a real failure to the UI. */
 async function undo(entry: AuditLogEntry): Promise<string> {
   const before = (entry.beforeSnapshot ?? {}) as Record<string, unknown>;
@@ -179,6 +214,25 @@ async function undo(entry: AuditLogEntry): Promise<string> {
       return '已恢复被覆盖的旧记忆';
     }
 
+    case 'goal_step': {
+      // Snapshot carries the step flags as they were before the toggle.
+      const goalId = String(before.goalId ?? '');
+      const steps = Array.isArray(before.steps) ? before.steps : null;
+      if (!goalId || !steps) throw new Error('缺少目标步骤快照，无法撤销');
+      await restoreGoalSteps(goalId, steps as Array<{ id: string; done: boolean }>);
+      return '已还原目标步骤勾选状态';
+    }
+
+    case 'feed_write':
+    case 'expense_tag': {
+      // Both are append-only records tagged to the user: undoing means removing
+      // the row that was added, which the snapshot identifies by id.
+      const id = String(before.ref ?? before.id ?? '');
+      if (!id) throw new Error('缺少记录 ID，无法撤销');
+      await removeTaggedRecord(entry.actionType, id);
+      return '已移除本次写入的记录';
+    }
+
     default:
       // expense_tag / goal_step roll back by restoring the recorded field; the
       // caller wrote those values through the generic path below.
@@ -227,27 +281,19 @@ export async function rollbackAction(id: string): Promise<RollbackResult> {
 /** Marks stale reversible entries as expired so the UI stops offering undo. */
 export async function expireStaleAudits(): Promise<number> {
   const cutoff = new Date(Date.now() - ROLLBACK_WINDOW_MS).toISOString();
-  const stale = await db
-    .select({ id: actionAuditLog.id })
-    .from(actionAuditLog)
+  // Filter in SQL by the cutoff; the previous version selected every open
+  // entry and compared dates in JS, and its duplicate `rollbackStatus` clause
+  // meant the time bound was never applied in the query at all.
+  const result = await db
+    .update(actionAuditLog)
+    .set({ rollbackStatus: 'expired' })
     .where(
       and(
         eq(actionAuditLog.rollbackStatus, 'none'),
         eq(actionAuditLog.isReversible, true),
-        // created_at older than the window
-        eq(actionAuditLog.rollbackStatus, 'none'),
+        lt(actionAuditLog.createdAt, cutoff),
       ),
-    );
-  let expired = 0;
-  for (const row of stale) {
-    const entry = await getAuditLog(row.id);
-    if (!entry) continue;
-    if (entry.createdAt >= cutoff) continue;
-    await db
-      .update(actionAuditLog)
-      .set({ rollbackStatus: 'expired' })
-      .where(eq(actionAuditLog.id, row.id));
-    expired += 1;
-  }
-  return expired;
+    )
+    .returning({ id: actionAuditLog.id });
+  return result.length;
 }

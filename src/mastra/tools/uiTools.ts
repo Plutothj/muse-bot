@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   createApproval,
   findStandingApproval,
+  getGoalRow,
   upsertArtifact,
   upsertFeed,
   upsertGoal,
@@ -221,10 +222,16 @@ export const upsertGoalTool = createTool({
   execute: async (input) => {
     const id = input.goalId ?? `goal-${crypto.randomUUID()}`;
     if (input.goalId && input.steps) {
+      // Snapshot the *old* checklist: recording the incoming one made undo a
+      // no-op (it restored the state that had just been applied).
+      const previous = await getGoalRow(id);
       await recordAction({
         actionType: 'goal_step',
         summary: `更新目标「${input.title}」的步骤清单`,
-        before: { goalId: id, steps: input.steps },
+        before: {
+          goalId: id,
+          steps: (previous?.steps ?? []).map((step) => ({ id: step.id, done: step.done })),
+        },
       });
     }
     const goal = await upsertGoal({

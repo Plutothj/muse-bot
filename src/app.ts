@@ -313,15 +313,19 @@ app.get('/v1/devices/connected', (c) =>
 
 app.post('/v1/chat/stream', chatStreamHandler)
 
-app.post('/v1/agent/status', async (c) => {
-  const body = await c.req.json<{
-    state?: 'idle' | 'thinking' | 'working' | 'waiting_approval'
-    statusText?: string
-    activeTaskCount?: number
-    pendingApprovalCount?: number
-  }>()
-  return c.json(updateAgentStatus(body))
-})
+// Debug override for the process-wide agent snapshot. Gated because any
+// authenticated client could otherwise fake "waiting approval" in every UI.
+if (process.env.MUSE_TEST_ENDPOINTS === '1') {
+  app.post('/v1/agent/status', async (c) => {
+    const body = await c.req.json<{
+      state?: 'idle' | 'thinking' | 'working' | 'waiting_approval'
+      statusText?: string
+      activeTaskCount?: number
+      pendingApprovalCount?: number
+    }>()
+    return c.json(updateAgentStatus(body))
+  })
+}
 
 // Spaces, approvals, messages, workflows, memory and plans.
 app.route('/v1', spaces)

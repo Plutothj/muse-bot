@@ -55,7 +55,40 @@ export type PlanInput = {
 
 type PlanTaskWithPrompt = PlanTaskNode & { prompt: string };
 
-const plans = new Map<string, { state: ParallelPlanState; prompts: Map<string, string> }>();
+type PlanEntry = {
+  state: ParallelPlanState;
+  prompts: Map<string, string>;
+  /** Per-task abort handles, so cancel stops the agents instead of relabelling. */
+  controllers: Map<string, AbortController>;
+  cancelled: boolean;
+};
+
+const plans = new Map<string, PlanEntry>();
+
+/** Per-plan lane cap (spec: <= 4) and process-wide cap (spec: <= 5). */
+const MAX_LANES_PER_PLAN = 4;
+const MAX_GLOBAL_LANES = 5;
+
+/** Runs `worker` over `items` with at most `limit` in flight. */
+async function mapWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const queue = [...items];
+  const size = Math.max(1, Math.min(limit, queue.length));
+  await Promise.all(
+    Array.from({ length: size }, async () => {
+      for (;;) {
+        const next = queue.shift();
+        if (next === undefined) return;
+        await worker(next);
+      }
+    }),
+  );
+}
+
+let globalLanesInUse = 0;
 
 const AGENT_IDS: Record<PlanAgent, string> = {
   research: 'researchSubAgent',
@@ -98,7 +131,12 @@ export async function runPlan(
   plan: { state: ParallelPlanState; prompts: Map<string, string> },
   emit?: PlanEmitter,
 ): Promise<ParallelPlanState> {
-  const entry = { state: plan.state, prompts: plan.prompts };
+  const entry: PlanEntry = {
+    state: plan.state,
+    prompts: plan.prompts,
+    controllers: new Map(),
+    cancelled: false,
+  };
   plans.set(plan.state.planId, entry);
 
   const publish = async () => {
@@ -121,31 +159,66 @@ export async function runPlan(
   const remaining = new Set(byId.keys());
 
   const runTask = async (task: PlanTaskNode): Promise<void> => {
+    // A cancel that landed while this task was queued must not start it.
+    if (entry.cancelled) {
+      task.status = 'cancelled';
+      task.progressText = '已被用户终止';
+      return;
+    }
+
     const startedAt = Date.now();
     task.status = 'running';
     task.progressText = '开始处理…';
+    const controller = new AbortController();
+    entry.controllers.set(task.taskId, controller);
     await publish();
 
     try {
       const agent = (
         mastra as unknown as { getAgent: (id: string) => { generate: (input: string, options: unknown) => Promise<{ text?: string }> } }
       ).getAgent(AGENT_IDS[task.assignedAgent]);
-      const result = await agent.generate(entry.prompts.get(task.taskId) ?? task.title, {
-        memory: { thread: entry.state.threadId, resource: 'owner' },
-      } as never);
-      task.status = 'done';
-      task.progressText = String(result.text ?? '').slice(0, 120) || '已完成';
+      globalLanesInUse += 1;
+      try {
+        const result = await agent.generate(entry.prompts.get(task.taskId) ?? task.title, {
+          memory: { thread: entry.state.threadId, resource: 'owner' },
+          abortSignal: controller.signal,
+        } as never);
+        // The agent may resolve normally right as the abort lands.
+        if (controller.signal.aborted) throw new Error('CANCELLED');
+        task.status = 'done';
+        task.progressText = String(result.text ?? '').slice(0, 120) || '已完成';
+      } finally {
+        globalLanesInUse = Math.max(0, globalLanesInUse - 1);
+      }
       task.durationMs = Date.now() - startedAt;
     } catch (error) {
-      task.status = 'failed';
-      task.error = error instanceof Error ? error.message : '子任务失败';
-      task.progressText = task.error;
+      const aborted = controller.signal.aborted || entry.cancelled;
+      task.status = aborted ? 'cancelled' : 'failed';
+      task.progressText = aborted
+        ? '已被用户终止'
+        : error instanceof Error
+          ? error.message
+          : '子任务失败';
+      if (!aborted) task.error = task.progressText;
       task.durationMs = Date.now() - startedAt;
+    } finally {
+      entry.controllers.delete(task.taskId);
     }
     await publish();
   };
 
   while (remaining.size > 0) {
+    // A cancel can land between waves; stop before scheduling more work.
+    if (entry.cancelled) {
+      for (const id of remaining) {
+        const task = byId.get(id)!;
+        task.status = 'cancelled';
+        task.progressText = '已被用户终止';
+      }
+      remaining.clear();
+      break;
+    }
+
     // Only start tasks whose dependencies are all done.
     const ready = [...remaining]
       .map((id) => byId.get(id)!)
@@ -173,12 +246,16 @@ export async function runPlan(
       continue;
     }
 
-    await Promise.all(
-      ready.map(async (task) => {
-        remaining.delete(task.taskId);
-        await runTask(task);
-      }),
+    // Lane caps: at most MAX_LANES_PER_PLAN start per wave, and never more than
+    // MAX_GLOBAL_LANES sub-agents in flight across every plan in the process.
+    const laneLimit = Math.max(
+      1,
+      Math.min(MAX_LANES_PER_PLAN, MAX_GLOBAL_LANES - globalLanesInUse),
     );
+    const wave = ready.slice(0, laneLimit);
+    for (const task of wave) remaining.delete(task.taskId);
+
+    await mapWithConcurrency(wave, laneLimit, runTask);
   }
 
   await publish();
@@ -205,6 +282,13 @@ export function publishParallelPlan(plan: {
 export function cancelPlan(planId: string): ParallelPlanState | null {
   const entry = plans.get(planId);
   if (!entry) return null;
+  entry.cancelled = true;
+  // Abort the in-flight sub-agents; relabelling alone let them keep running and
+  // then overwrite their status back to `done` when they finished.
+  for (const controller of entry.controllers.values()) {
+    controller.abort(new Error('PLAN_CANCELLED'));
+  }
+  entry.controllers.clear();
   for (const task of entry.state.tasks) {
     if (task.status === 'pending' || task.status === 'running') {
       task.status = 'cancelled';
@@ -212,5 +296,15 @@ export function cancelPlan(planId: string): ParallelPlanState | null {
     }
   }
   entry.state.updatedAt = new Date().toISOString();
-  return snapshot(planId);
+  const next = snapshot(planId);
+  if (next) {
+    pushToClients({
+      type: 'thread_message',
+      threadId: next.threadId,
+      messageId: `${next.planId}-update`,
+      parts: [{ type: 'data-parallel-plan', id: next.planId, data: next }],
+      createdAt: next.updatedAt,
+    });
+  }
+  return next;
 }

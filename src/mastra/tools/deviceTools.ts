@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { invokeDeviceTool } from '../../ws/deviceHub.js';
 import { getApproval } from '../../storage/spaces.js';
+import { recordAction } from '../../services/rollbackEngine.js';
 
 /**
  * Cloud → phone tool bridge.
@@ -81,6 +82,46 @@ export const callAndroidDevice = createTool({
         // Approval was already verified above, so the phone must not ask again.
         preApproved: gated,
       });
+
+      // Calendar writes are reversible, so they need an audit row: without a
+      // `calendar_upsert` record the undo path existed but could never fire.
+      // The "before" state is whatever the phone reported for this event.
+      if (result.ok && input.tool === 'device.calendar_upsert_event') {
+        const args = input.args as Record<string, unknown>;
+        const data = (result.result as { data?: Record<string, unknown> } | undefined)?.data ?? {};
+        const eventId = String(data.eventId ?? args.eventId ?? '');
+        const existed = Boolean(args.eventId);
+        void recordAction({
+          actionType: 'calendar_upsert',
+          summary: existed ? `修改日程：${String(args.title ?? '')}` : `新建日程：${String(args.title ?? '')}`,
+          before: existed
+            ? {
+                existed: true,
+                eventId,
+                title: args.titleSnapshot ?? args.title,
+                startDateIso: args.startDateIso,
+                endDateIso: args.endDateIso,
+                location: args.location,
+                notes: args.notes,
+              }
+            : { existed: false, eventId, title: args.title },
+          after: { eventId, title: args.title, startDateIso: args.startDateIso },
+        }).catch((error) => console.warn('[deviceTools] calendar audit failed', error));
+      }
+
+      if (result.ok && input.tool === 'device.calendar_delete_event') {
+        const args = input.args as Record<string, unknown>;
+        void recordAction({
+          actionType: 'calendar_upsert',
+          summary: `删除日程：${String(args.titleSnapshot ?? args.eventId ?? '')}`,
+          // Unrecoverable from here: the agent only knows the id, and the phone
+          // does not return the deleted fields. Logged as irreversible so the
+          // UI never offers a button that cannot work.
+          reversible: false,
+          before: { existed: true, eventId: String(args.eventId ?? '') },
+        }).catch((error) => console.warn('[deviceTools] calendar delete audit failed', error));
+      }
+
       return {
         ok: result.ok,
         message: String((result.result as { message?: string } | undefined)?.message ?? (result.ok ? 'ok' : result.error ?? 'failed')),
