@@ -105,6 +105,11 @@ export async function inferPlaceTag(input: {
 
   try {
     // One combined query is cheaper than several typed ones.
+    //
+    // Radius is deliberately small. At 300m a subway entrance next to a
+    // landmark wins and every city-centre visit read as "transit" — being
+    // *near* a station says nothing about why the user is there. Only a POI
+    // the user is essentially standing in counts.
     const nearby = await searchNearby({
       lat,
       lng,
@@ -114,7 +119,7 @@ export async function inferPlaceTag(input: {
         AMAP_TYPES.subway,
         AMAP_TYPES.bus,
       ].join('|'),
-      radius: 300,
+      radius: 120,
       limit: 10,
     });
 
@@ -135,13 +140,27 @@ export async function inferPlaceTag(input: {
   }
 }
 
-/** Closest POI whose type maps to a semantic tag. */
+/**
+ * Closest POI whose type maps to a semantic tag.
+ *
+ * Deprioritises transit: standing next to a station does not mean the user is
+ * travelling, so a supermarket or gym at the same distance wins. Transit is
+ * only chosen when nothing else matches at all.
+ */
 function pickAnchor(pois: NearbyPlace[]): { tag: PlaceSemanticTag; poi: NearbyPlace } | null {
+  let transitMatch: { tag: PlaceSemanticTag; poi: NearbyPlace } | null = null;
+
   for (const poi of pois) {
     const tag = classifyByType(poi.type);
-    if (tag) return { tag, poi };
+    if (!tag) continue;
+    if (tag === 'transit') {
+      transitMatch ??= { tag, poi };
+      continue;
+    }
+    return { tag, poi };
   }
-  return null;
+
+  return transitMatch;
 }
 
 /** Haversine distance in metres. */
