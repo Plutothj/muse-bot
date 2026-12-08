@@ -22,6 +22,7 @@ const DEVICE_TOOLS = [
   'device.update_live_activity',
   'device.save_parking_pin',
   'device.create_shopping_checklist',
+  'device.toggle_checklist_item',
   'device.calendar_list_events',
   'device.calendar_upsert_event',
   'device.calendar_delete_event',
@@ -41,7 +42,14 @@ const deviceToolSchema = z.object({
   args: z
     .record(z.string(), z.unknown())
     .default({})
-    .describe('Tool-specific arguments, e.g. { "title": "喝水" } for a reminder'),
+    .describe(
+      'Tool-specific arguments。' +
+        ' device.schedule_local_reminder: { title, body?, atIso }（atIso 为 ISO 时间，缺省则 60 秒后）；' +
+        ' device.speak_briefing: { text }（会把 text 真正读出来）；' +
+        ' device.create_shopping_checklist: { title, items: string[] }（items 必填）；' +
+        ' device.toggle_checklist_item: { checklistId, itemId }；' +
+        ' device.open_deep_link: { url }',
+    ),
   approvalId: z
     .string()
     .optional()
