@@ -10,7 +10,10 @@ import type { MemoryCandidate } from '../types/memory.js';
  * This must stay deterministic — no model judgement involved.
  */
 const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
-  { name: 'password', re: /(密码|password|passwd|pwd)\s*[:：=]\s*\S+/i },
+  // Matches "密码: xxx", "password = xxx" and the Chinese phrasing "密码是 xxx"
+  // / "密码为 xxx" — the copula form was the most common real-world wording and
+  // the separator-only pattern let it through.
+  { name: 'password', re: /(密码|password|passwd|pwd)\s*(?:[:：=]|是|为|is)?\s*\S{4,}/i },
   { name: 'otp', re: /\b\d{4,8}\b\s*(是|为)?\s*(验证码|otp|verification code)/i },
   { name: 'otp2', re: /(验证码|otp)\s*[:：=]?\s*\d{4,8}/i },
   { name: 'bank_card', re: /\b(?:\d[ -]?){16,19}\b/ },

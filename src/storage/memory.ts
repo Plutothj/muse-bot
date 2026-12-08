@@ -43,12 +43,13 @@ export async function addEpisode(input: {
 }): Promise<MemoryEpisode> {
   const id = `ep-${crypto.randomUUID()}`;
   const occurredAt = input.occurredAt ?? now();
-  // Only low-importance trivia expires; milestones stay forever.
+  // Only low-importance trivia expires; milestones stay forever. The previous
+  // expression evaluated to `undefined` for importance <= 2 — falsy — so trivia
+  // was stored with `expiresAt = null` and never expired at all.
   const importance = input.importance ?? 2;
+  const ttlDays = input.ttlDays ?? (importance <= 2 ? 7 : null);
   const expiresAt =
-    input.ttlDays ?? (importance <= 2 ? undefined : null)
-      ? new Date(Date.now() + (input.ttlDays ?? 7) * 864e5).toISOString()
-      : null;
+    ttlDays === null ? null : new Date(Date.now() + ttlDays * 864e5).toISOString();
 
   await db.insert(memoryEpisodes).values({
     id,

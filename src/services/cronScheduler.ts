@@ -120,12 +120,16 @@ async function nightlyMemoryTidy(): Promise<void> {
     // candidate skills, both of which run after the summary is produced.
     await rebuildMemoryMirrors();
     const crystal = await crystallizeSkills();
+    // Drop expired trivia (L1: importance <= 2 ages out after 7 days). The
+    // helper existed but had no caller, so episodes accumulated forever.
+    const { purgeExpiredEpisodes } = await import('../storage/memory.js');
+    const purged = await purgeExpiredEpisodes();
     // Mark undo entries past their window so the activity console stops
     // offering a button that can only fail.
     const { expireStaleAudits } = await import('./rollbackEngine.js');
     const expired = await expireStaleAudits();
     console.log(
-      `[cron] nightly memory tidy done (new skill candidates: ${crystal.created}, expired audits: ${expired})`,
+      `[cron] nightly memory tidy done (new skill candidates: ${crystal.created}, purged episodes: ${purged}, expired audits: ${expired})`,
     );
   } catch (error) {
     console.warn('[cron] nightly memory tidy failed', error);

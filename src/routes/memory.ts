@@ -13,6 +13,7 @@ import {
 } from '../storage/memory.js';
 import type { MemoryFactCategory } from '../types/memory.js';
 import { applyUserEdit, forgetFactById } from '../services/memoryExtractor.js';
+import { containsSecret } from '../services/memorySafety.js';
 import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
 import { buildProfileSummary, PROFILE_FIELDS } from '../services/userProfile.js';
 
@@ -67,6 +68,11 @@ memory.patch('/facts/:id', async (c) => {
     visibility?: 'private' | 'shareable';
   };
   const body = await c.req.json<FactPatch>().catch(() => ({}) as FactPatch);
+  // Same guard as the POST path: memory must never absorb a password, OTP or
+  // card number, no matter which endpoint wrote it.
+  if (body.content && containsSecret(body.content)) {
+    return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+  }
   const updated = await updateFact(c.req.param('id'), {
     ...body,
     // A manual edit is the strongest signal we have.
@@ -113,6 +119,11 @@ memory.put('/files/:name', async (c) => {
   }
   const body = await c.req.json<{ content?: string }>().catch(() => ({}) as { content?: string });
   if (typeof body.content !== 'string') return c.json({ error: 'content is required' }, 400);
+  // These files feed straight into the prompt, so they get the same secret
+  // screen as the fact endpoints.
+  if (containsSecret(body.content)) {
+    return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+  }
   await writeMemoryFile(name, body.content);
   return c.json({ name, content: body.content });
 });

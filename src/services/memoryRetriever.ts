@@ -7,11 +7,32 @@ import {
   listCoreFacts,
   listFacts,
   listRecentEpisodes,
+  readMemoryFile,
   upsertFact,
   writeMemoryFile,
 } from '../storage/memory.js';
 import type { MemoryFact } from '../types/memory.js';
 import { buildMemoryFiles } from './memoryFiles.js';
+
+/**
+ * The user-authored mirrors that the model should treat as ground truth.
+ *
+ * MEMORY.md is generated from the fact table, so feeding it back at full weight
+ * would duplicate what the extractor already contributes; USER.md and SOUL.md
+ * are written by the user and are the two that carry real authority.
+ */
+const AUTHORITATIVE_MIRRORS = ['USER.md', 'SOUL.md'] as const;
+const MIRROR_BUDGET_CHARS = 1800;
+
+async function readMemoryMirrors(): Promise<Array<{ name: string; content: string }>> {
+  const files = await Promise.all(
+    AUTHORITATIVE_MIRRORS.map(async (name) => ({
+      name,
+      content: (await readMemoryFile(name)) ?? '',
+    })),
+  );
+  return files.filter((file) => file.content.trim().length > 0);
+}
 
 /**
  * Memory assembly for the system prompt.
@@ -57,10 +78,14 @@ export async function retrieveMemory(input: {
   query?: string;
   city?: string;
 }): Promise<RetrievedMemory> {
-  const [core, allFacts, episodes] = await Promise.all([
+  const [core, allFacts, episodes, mirrors] = await Promise.all([
     listCoreFacts(CORE_LINE_BUDGET),
     listFacts(),
     listRecentEpisodes({ days: 7, limit: 20 }),
+    // The Markdown mirrors are the user's own edits and outrank anything the
+    // extractor inferred. They used to be written to disk and then never read,
+    // so an edit in /settings/memory changed nothing the model could see.
+    readMemoryMirrors(),
   ]);
 
   const coreIds = new Set(core.map((fact) => fact.id));
@@ -107,6 +132,18 @@ export async function retrieveMemory(input: {
     for (const episode of episodesScored) {
       const day = episode.occurredAt.slice(0, 10);
       lines.push(`- ${day} ${episode.summary}`);
+    }
+  }
+  if (mirrors.length > 0) {
+    // Placed last and labelled as authoritative: when the user edits these,
+    // their wording wins over anything the extractor inferred above.
+    lines.push('【用户手写的记忆（最高可信度，与上面冲突时以此为准）】');
+    let budget = MIRROR_BUDGET_CHARS;
+    for (const file of mirrors) {
+      if (budget <= 0) break;
+      const body = file.content.trim().slice(0, budget);
+      budget -= body.length;
+      lines.push(`--- ${file.name} ---`, body);
     }
   }
 
