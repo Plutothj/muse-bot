@@ -12,8 +12,9 @@ import {
   writeMemoryFile,
 } from '../storage/memory.js';
 import type { MemoryFactCategory } from '../types/memory.js';
-import { applyUserEdit, forgetFactById } from '../services/memoryExtractor.js';
+import { applyUserEdit, extractMemory, forgetFactById } from '../services/memoryExtractor.js';
 import { containsSecret } from '../services/memorySafety.js';
+import { parseMemoryArchive } from '../services/memoryImport.js';
 import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
 import { buildProfileSummary, PROFILE_FIELDS } from '../services/userProfile.js';
 
@@ -126,6 +127,57 @@ memory.put('/files/:name', async (c) => {
   }
   await writeMemoryFile(name, body.content);
   return c.json({ name, content: body.content });
+});
+
+/**
+ * Imports an export from another assistant (zip of Markdown/JSON, or one file).
+ *
+ * The archive is parsed and secret-screened here, then a single extraction pass
+ * turns it into structured facts. `dryRun` returns what would be imported so the
+ * settings screen can show a preview before writing anything.
+ */
+memory.post('/import', async (c) => {
+  const body = await c.req
+    .json<{ base64?: string; text?: string; filename?: string; dryRun?: boolean }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  let parsed;
+  try {
+    parsed = parseMemoryArchive({
+      base64: body.base64,
+      text: body.text,
+      filename: body.filename,
+    });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '导入失败' }, 400);
+  }
+
+  if (body.dryRun) {
+    return c.json({
+      ok: true,
+      dryRun: true,
+      files: parsed.files.map((file) => ({ name: file.name, chars: file.text.length })),
+      skipped: parsed.skipped,
+      truncated: parsed.truncated,
+      preview: parsed.text.slice(0, 800),
+    });
+  }
+
+  // Reuse the conversation extractor: it already knows how to turn prose into
+  // deduplicated facts and refuses credentials a second time.
+  const outcome = await extractMemory({
+    userText: parsed.text,
+    threadId: 'memory-import',
+  });
+
+  return c.json({
+    ok: true,
+    written: outcome?.written ?? 0,
+    forgotten: outcome?.forgotten ?? 0,
+    files: parsed.files.map((file) => ({ name: file.name, chars: file.text.length })),
+    skipped: parsed.skipped,
+    truncated: parsed.truncated,
+  });
 });
 
 /** What the model would currently see, useful for debugging recall quality. */
