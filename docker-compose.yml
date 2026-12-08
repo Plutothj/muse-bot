@@ -11,18 +11,22 @@ services:
       AIO_SANDBOX_URL: http://sandbox:8080
       AIO_SANDBOX_API_KEY: ${AIO_SANDBOX_API_KEY:?Set AIO_SANDBOX_API_KEY in .env}
       BOT_API_TOKEN: ${BOT_API_TOKEN:-}
-      S3_ENDPOINT: ${S3_ENDPOINT:-}
-      S3_REGION: ${S3_REGION:-auto}
-      S3_BUCKET: ${S3_BUCKET:-}
-      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
-      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
-      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_BUCKET: ${MINIO_BUCKET:-muse}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-museadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-museadmin123}
+      MINIO_REGION: us-east-1
+      MINIO_FORCE_PATH_STYLE: 'true'
+      # Optional public base (reverse proxy) if objects should bypass the API.
+      MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
       KNOWLEDGE_DB_URL: file:/app/data/knowledge.db
       KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-tencent-tokenhub/kinfra-text-embedding-4b}
       EVENTS_DB_URL: file:/app/data/knowledge.db
     depends_on:
       sandbox:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     volumes:
       - app_data:/app/data
@@ -57,6 +61,27 @@ services:
       retries: 5
       start_period: 30s
 
+  minio:
+    image: minio/minio:latest
+    container_name: muse-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-museadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-museadmin123}
+    ports:
+      # API stays on the internal network; only the console is published for
+      # operators. The app proxies downloads, so devices never need :9000.
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -73,6 +98,7 @@ services:
       - app
 
 volumes:
+  minio_data:
   app_data:
   sandbox_data:
   caddy_data:

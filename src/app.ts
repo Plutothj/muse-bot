@@ -2,7 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 import { Hono } from 'hono'
 import type { HonoBindings, HonoVariables } from '@mastra/hono'
-import { getObjectBytes, getSignedDownloadUrl, objectStorageEnabled, putObject } from './storage/object-store.js'
+import {
+  ensureBucket,
+  getObjectBytes,
+  getObjectStream,
+  getPublicObjectUrl,
+  objectStorageEnabled,
+  putObject,
+  storageHealth,
+} from './storage/object-store.js'
 import { ingestUploadedText } from './mastra/knowledge.js'
 import { listDevices, notifyAll, registerDevice } from './storage/events.js'
 import { getAgentStatus, updateAgentStatus } from './services/agentStatus.js'
@@ -24,6 +32,7 @@ import { startScheduler } from './services/cronScheduler.js'
 // Schema + seed before any route can be hit.
 await initSchema()
 await ensureMainThread()
+await ensureBucket()
 
 const app = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>()
 
@@ -43,7 +52,17 @@ const inlineTypes: Record<string, string> = {
 
 const apiToken = process.env.BOT_API_TOKEN
 
-app.get('/health', (c) => c.json({ status: 'ok' }))
+app.get('/health', async (c) => {
+  // Storage is a hard dependency for uploads, so surface it instead of
+  // reporting a healthy service that silently rejects files.
+  const storage = await storageHealth().catch(() => ({
+    enabled: objectStorageEnabled,
+    backend: 'unknown',
+    bucket: '',
+    reachable: false,
+  }))
+  return c.json({ status: 'ok', storage })
+})
 
 const devOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:8081,http://localhost:19006,http://localhost:8082')
   .split(',')
@@ -198,7 +217,7 @@ app.post('/uploads', async (c) => {
         },
       ],
     })
-    storage = 'tos'
+    storage = 'minio'
   }
 
   let sandboxPath: string | null = null
@@ -218,6 +237,8 @@ app.post('/uploads', async (c) => {
     }
   }
 
+  // Always hand back the API path: /uploads/:id proxies the object, so the
+  // device never needs network access to MinIO itself.
   const url = objectStorageEnabled ? `/uploads/${fileId}` : `/files/uploads/${fileId}/v1/${name}`
   return c.json({ fileId, name, version: 1, url, sandboxPath, storage })
 })
@@ -228,7 +249,20 @@ app.get('/uploads/:fileId', async (c) => {
   if (!meta) return c.json({ error: 'file not found' }, 404)
   const latest = meta.versions[meta.versions.length - 1]
   const download = c.req.query('download') === '1'
-  return c.redirect(await getSignedDownloadUrl(latest.key, download ? meta.name : undefined, 900))
+
+  // Proxy the bytes rather than redirecting to MinIO. A signed URL points at
+  // the internal endpoint (e.g. minio:9000), which the phone cannot resolve;
+  // proxying also keeps the object private behind BOT_API_TOKEN.
+  const object = await getObjectStream(latest.key)
+  if (!object) return c.json({ error: 'object not found' }, 404)
+
+  c.header('Content-Type', latest.contentType || 'application/octet-stream')
+  c.header(
+    'Content-Disposition',
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(meta.name)}"`,
+  )
+  if (object.contentLength) c.header('Content-Length', String(object.contentLength))
+  return c.body(object.body)
 })
 
 app.get('/uploads/:fileId/versions', async (c) => {
