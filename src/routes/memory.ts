@@ -14,6 +14,7 @@ import {
 import type { MemoryFactCategory } from '../types/memory.js';
 import { applyUserEdit, forgetFactById } from '../services/memoryExtractor.js';
 import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
+import { buildProfileSummary, PROFILE_FIELDS } from '../services/userProfile.js';
 
 const memory = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
 
@@ -124,6 +125,34 @@ memory.get('/preview', async (c) => {
     core: recalled.coreFacts.length,
     recalled: recalled.recalledFacts.length,
     episodes: recalled.recentEpisodes.length,
+  });
+});
+
+/**
+ * Profile completeness for the settings card.
+ *
+ * `missing[].ask` is the same wording the agent uses, so the user sees exactly
+ * what would be asked rather than a dry field list.
+ */
+memory.get('/profile', async (c) => {
+  const summary = await buildProfileSummary();
+  return c.json({
+    completeness: summary.completeness,
+    settled: summary.settled,
+    fields: PROFILE_FIELDS.map((field) => ({
+      key: field.key,
+      label: field.label,
+      ask: field.ask,
+      why: field.why,
+    })),
+    filled: summary.filled,
+    missing: summary.missing.map((field) => ({
+      key: field.key,
+      label: field.label,
+      ask: field.ask,
+      why: field.why,
+      contextual: Boolean(field.contextual),
+    })),
   });
 });
 

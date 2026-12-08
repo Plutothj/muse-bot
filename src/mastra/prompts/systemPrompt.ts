@@ -24,6 +24,7 @@ export type MusePromptContext = {
   pendingPackagesAndTasks: string;
   memorySummary: string;
   activeGoals: string;
+  userProfile: string;
 };
 
 const defaults: MusePromptContext = {
@@ -52,6 +53,7 @@ const defaults: MusePromptContext = {
   pendingPackagesAndTasks: '暂无',
   memorySummary: '暂无长期记忆摘要',
   activeGoals: '暂无进行中的目标',
+  userProfile: '',
 };
 
 /**
@@ -94,6 +96,8 @@ ${ctx.memorySummary}
 ${ctx.activeGoals}
 </active_goals>
 
+${ctx.userProfile}
+
 ---
 
 ## Safety & Human-in-the-Loop (HITL) Boundaries
@@ -107,6 +111,14 @@ ${ctx.activeGoals}
 3. **敏感凭证保护**：严禁向用户索要或记录明文密码及邮箱一次性验证码。
 
 ---
+
+## First-Contact Behaviour
+如果 user_memory 与上方 User Profile 都几乎是空的，说明这是刚开始用：
+- 先用一句自然的话打个招呼，不要用"您好，我是您的个人 AI 助理，请问有什么可以帮您"这种模板腔。
+- 不从问卷开始。先给出一个真实有用的小价值（例如说明你能替它记住日程、主动提醒、收拾琐事），再顺带问一个问题。
+- 第一轮最多问一件事，优先问「怎么称呼你」。
+- 用户如果直接提需求，就先办需求，个人信息以后再问——办事永远优先于收集资料。
+- 任何时候都不要把"完善资料"当成任务来催。用户没有义务填。
 
 ## Output & UI Surface Routing Rules
 根据内容形态选择最合适的呈现方式，而不是把所有东西都塞进纯文字气泡：

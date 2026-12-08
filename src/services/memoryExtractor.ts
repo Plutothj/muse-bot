@@ -26,7 +26,28 @@ const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最�
 3. 用户明确说"记住/以后/我一直"时 confidence 记 1.0；普通陈述 0.8；从语气推断的 0.6。
 4. 用户明确要求"忘掉/别再提"的，放进 forget，factKey 必须与已有记忆的键一致；不确定时留空。
 5. 绝不记录密码、验证码、银行卡、身份证、API 密钥。
-6. factKey 用稳定的 snake_case 槽位名，同一个概念永远用同一个键（如 home_city、coffee_pref、commute_mode）。
+6. factKey 用稳定的 snake_case 槽位名，同一个概念永远用同一个键。
+
+**画像槽位（用户主动说到时，必须使用这些 key，不要自创同义词）**：
+- display_name：用户希望被怎么称呼
+- gender：性别（只记用户明说的，不要从名字推断）
+- age_range：年龄段（写成"30 多"这种区间，不要记精确年龄）
+- height_cm：身高，只存数字（如 175）
+- weight_kg：体重，只存数字（如 68）
+- wake_time / sleep_time：作息时间（如 07:00 / 23:30）
+- exercise_habit：运动习惯
+- diet_preference：饮食偏好或忌口
+- occupation：职业
+- commute_mode：通勤方式（地铁/开车/骑行/步行）
+- work_location：常去的公司或区域
+- home_city：常住城市（已有则沿用）
+
+其他稳定偏好用自拟 snake_case，例如 coffee_pref、airline_pref、meeting_pref。
+
+**重要**：身体数据（身高/体重/年龄）与性别属于敏感信息。
+- 只记用户自己说出来的，绝不推测。
+- 这些条目的 visibility 一律为 private。
+- 如果用户是在玩笑或假设语境里说的（"要是我是 180"），不要记。
 
 只输出 JSON。`;
 
@@ -45,7 +66,9 @@ type ExtractorAgent = {
 async function getExtractor(): Promise<ExtractorAgent | null> {
   try {
     const { mastra } = await import('../mastra/index.js');
-    return (mastra as unknown as { getAgent: (id: string) => ExtractorAgent }).getAgent('museAgent');
+    return (mastra as unknown as { getAgent: (id: string) => ExtractorAgent }).getAgent(
+      'memoryExtractorAgent',
+    );
   } catch (error) {
     console.warn('[memory] extractor unavailable', error);
     return null;

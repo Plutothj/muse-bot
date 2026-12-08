@@ -7,6 +7,7 @@ import { getAioSandboxTools } from '../mcp/aio-sandbox.js';
 import { buildStaticSystemPrompt, type MusePromptContext } from '../prompts/systemPrompt.js';
 import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
+import { buildProfilePrompt, buildProfileSummary } from '../../services/userProfile.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { webSearchTool } from '../tools/deepseek-search.js';
 import { locationTools } from '../tools/locationTools.js';
@@ -81,6 +82,17 @@ export const museAgent = new Agent({
     // believe the user had no commitments and skip progress nudges entirely.
     const activeGoals = await activeGoalsSummary();
 
+    // Profile gaps drive gentle, one-at-a-time questions. Passing the turn text
+    // lets contextual fields (height/weight) stay silent unless the user is
+    // already talking about fitness or food.
+    let userProfile: string | undefined;
+    try {
+      const profile = await buildProfileSummary(query);
+      userProfile = buildProfilePrompt(profile);
+    } catch (error) {
+      console.warn('[museAgent] profile summary failed', error);
+    }
+
     // Only stable, non-volatile fields feed the cached prefix.
     return buildStaticSystemPrompt({
       agentName: live?.agentName,
@@ -88,6 +100,7 @@ export const museAgent = new Agent({
       verbosityLevel: live?.verbosityLevel,
       memorySummary,
       activeGoals,
+      userProfile,
     });
   },
   model: defaultModel,

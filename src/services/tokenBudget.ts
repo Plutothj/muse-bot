@@ -114,20 +114,40 @@ export async function isBackgroundBudgetPaused(): Promise<boolean> {
   return usage.backgroundPaused;
 }
 
-/** Extracts usage from a Mastra step-finish chunk, tolerating shape changes. */
+/**
+ * Extracts usage from a Mastra `step-finish` chunk.
+ *
+ * IMPORTANT: `output.usage` is *this step's* usage, but on a multi-step run
+ * every step re-sends the whole conversation, so summing per-step usage
+ * double-counts history and blows the per-run budget within a couple of
+ * steps (a 3-step turn reported >50k input and got aborted mid-answer).
+ *
+ * `payload.totalUsage` / `payload.output.steps` carry the running total for
+ * the turn, which is the number that should be compared against the budget.
+ * The returned `isCumulative` flag tells the caller whether to add or replace.
+ */
 export function usageFromChunk(chunk: unknown): {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  /** True when the values are the turn total, not a per-step delta. */
+  isCumulative: boolean;
 } {
   const payload = (chunk as { payload?: Record<string, unknown> })?.payload ?? {};
   const output = (payload.output ?? {}) as Record<string, unknown>;
-  const usage = (output.usage ?? payload.usage ?? {}) as Record<string, unknown>;
 
-  const inputTokens = Number(usage.inputTokens ?? usage.promptTokens ?? 0) || 0;
-  const outputTokens = Number(usage.outputTokens ?? usage.completionTokens ?? 0) || 0;
-  const cachedTokens =
-    Number(usage.cachedInputTokens ?? (usage as { cachedTokens?: number }).cachedTokens ?? 0) || 0;
+  // Prefer the turn total when the runtime provides it.
+  const total = (payload.totalUsage ?? output.totalUsage) as Record<string, unknown> | undefined;
+  const source = total ?? ((output.usage ?? payload.usage ?? {}) as Record<string, unknown>);
 
-  return { inputTokens, outputTokens, cachedTokens };
+  const readNumber = (value: unknown): number => (Number.isFinite(Number(value)) ? Number(value) : 0);
+
+  return {
+    inputTokens: readNumber(source.inputTokens ?? source.promptTokens),
+    outputTokens: readNumber(source.outputTokens ?? source.completionTokens),
+    cachedTokens: readNumber(
+      source.cachedInputTokens ?? (source as { cachedTokens?: number }).cachedTokens,
+    ),
+    isCumulative: Boolean(total),
+  };
 }

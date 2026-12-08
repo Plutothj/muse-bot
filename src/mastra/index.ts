@@ -11,6 +11,7 @@ import {
 } from '@mastra/observability';
 
 import { intentRouterAgent } from './agents/intent-router.js';
+import { memoryExtractorAgent } from './agents/memory-extractor.js';
 import { museAgent } from './agents/muse-agent.js';
 import {
   androidSubAgent,
@@ -27,6 +28,9 @@ export const mastra = new Mastra({
     museAgent,
     // Memory-free classifier used by the intent router; see intent-router.ts.
     intentRouterAgent,
+    // Memory-free extractor; see memory-extractor.ts (reusing museAgent failed
+    // because Observational Memory requires a threadId).
+    memoryExtractorAgent,
     weatherAgent,
     // Specialist lanes used by dispatch_parallel_plan.
     researchSubAgent,

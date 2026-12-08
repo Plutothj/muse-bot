@@ -88,11 +88,22 @@ export function finishRun(runId: string): void {
   activeRuns.delete(runId);
 }
 
-/** Adds token usage and reports whether the run blew its ceiling. */
-export function accountTokens(runId: string, tokens: number): { exceeded: boolean; used: number } {
+/**
+ * Records token usage for a run and reports whether it blew its ceiling.
+ *
+ * `cumulative` must be true when `tokens` is the turn total reported by the
+ * runtime. Adding a running total on top of the previous total double-counts
+ * every step's history replay, which aborted healthy runs mid-answer.
+ */
+export function accountTokens(
+  runId: string,
+  tokens: number,
+  options: { cumulative?: boolean } = {},
+): { exceeded: boolean; used: number } {
   const run = activeRuns.get(runId);
   if (!run) return { exceeded: false, used: 0 };
-  run.tokensUsed += Math.max(0, Math.round(tokens));
+  const value = Math.max(0, Math.round(tokens));
+  run.tokensUsed = options.cumulative ? value : run.tokensUsed + value;
   if (run.tokensUsed > run.maxTokens) {
     run.controller.abort(new Error('TOKEN_BUDGET_EXCEEDED'));
     activeRuns.delete(runId);

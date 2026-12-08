@@ -371,10 +371,19 @@ export async function chatStreamHandler(c: Context) {
           // numbers match what the provider actually billed.
           if (chunk.type === 'step-finish') {
             const usage = usageFromChunk(chunk);
-            void recordUsage(usage).catch((error) =>
-              console.warn('[chatStream] usage record failed', error),
+            // The daily ledger takes deltas only. Cumulative totals are
+            // compared against the run budget, but recording them as spend
+            // would bill the same tokens once per step.
+            if (!usage.isCumulative) {
+              void recordUsage(usage).catch((error) =>
+                console.warn('[chatStream] usage record failed', error),
+              );
+            }
+            const budget = accountTokens(
+              run.runId,
+              usage.inputTokens + usage.outputTokens,
+              { cumulative: usage.isCumulative },
             );
-            const budget = accountTokens(run.runId, usage.inputTokens + usage.outputTokens);
             if (budget.exceeded) abortReason = 'TOKEN_BUDGET_EXCEEDED';
           }
 
