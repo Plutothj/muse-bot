@@ -1,0 +1,394 @@
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
+
+import {
+  createApproval,
+  findStandingApproval,
+  upsertArtifact,
+  upsertFeed,
+  upsertGoal,
+  upsertIdea,
+} from '../../storage/spaces.js';
+import { newApprovalId, waitForApproval } from '../../services/approvalBroker.js';
+import { pushToClients } from '../../services/serverPush.js';
+import { updateAgentStatus } from '../../services/agentStatus.js';
+import { notifyAll } from '../../storage/events.js';
+import { publishParallelPlan, planFromInput } from '../../services/parallelPlan.js';
+import { createWorkflowFromProposal } from '../../services/workflowRunner.js';
+import { recordAction } from '../../services/rollbackEngine.js';
+import { getArtifactRow } from '../../storage/spaces.js';
+
+/**
+ * UI delivery tools.
+ *
+ * These exist so the model can hand the app a structured card instead of
+ * embedding JSON in prose. Every tool returns `{ __uiSurface, payload }`; the
+ * chat stream translates that into a `data-*` part, and the drawer spaces are
+ * written to LibSQL at the same time so they survive a restart.
+ */
+
+const surface = <T extends Record<string, unknown>>(kind: string, payload: T) => ({
+  __uiSurface: kind,
+  payload,
+});
+
+/** Every surface-returning tool declares this so Mastra's output typing lines up. */
+const surfaceOutput = z.object({
+  __uiSurface: z.string(),
+  payload: z.record(z.string(), z.unknown()),
+});
+
+function threadFrom(context: unknown): string {
+  const ctx = context as { requestContext?: { get?: (key: string) => unknown } } | undefined;
+  const fromContext = ctx?.requestContext?.get?.('threadId');
+  return typeof fromContext === 'string' && fromContext ? fromContext : 'main';
+}
+
+export const requestUserApproval = createTool({
+  id: 'request_user_approval',
+  description:
+    'Request explicit user approval before an irreversible or externally visible action (sending messages, deleting shared data, payments). The tool blocks until the user approves or rejects on their phone.',
+  inputSchema: z.object({
+    actionType: z
+      .enum(['send_email', 'calendar_write', 'external_post', 'payment', 'other'])
+      .describe('Category used to pick the card styling and risk copy'),
+    serviceName: z.string().describe('Which service/app the action touches'),
+    title: z.string().describe('One-line summary, e.g. 发送回复给老王'),
+    riskLevel: z.enum(['medium', 'high']).default('medium'),
+    details: z
+      .array(z.object({ label: z.string(), value: z.string() }))
+      .default([])
+      .describe('Key/value rows shown on the card'),
+    allowedScopes: z
+      .array(z.enum(['once', 'task', 'always']))
+      .default(['once', 'task', 'always']),
+  }),
+  outputSchema: z.object({
+    approved: z.boolean(),
+    status: z.enum(['approved', 'rejected', 'expired']),
+    scope: z.enum(['once', 'task', 'always']),
+    approvalId: z.string(),
+  }),
+  execute: async (input, context) => {
+    // A standing "always" grant turns this into an instant yes: the user already
+    // said this category of action does not need a card again today.
+    const standing = await findStandingApproval({ actionType: input.actionType });
+    if (standing) {
+      return {
+        approved: true,
+        status: 'approved' as const,
+        scope: 'always' as const,
+        approvalId: standing.id,
+      };
+    }
+
+    const approvalId = newApprovalId();
+    const threadId = threadFrom(context);
+
+    await createApproval({
+      id: approvalId,
+      threadId,
+      actionType: input.actionType,
+      payload: {
+        title: input.title,
+        serviceName: input.serviceName,
+        riskLevel: input.riskLevel,
+        details: input.details,
+        allowedScopes: input.allowedScopes,
+      },
+    });
+
+    updateAgentStatus({
+      state: 'waiting_approval',
+      statusText: '等待你的批准',
+      pendingApprovalCount: 1,
+    });
+
+    pushToClients({
+      type: 'approval_request',
+      approvalId,
+      threadId,
+      payload: {
+        approvalId,
+        actionType: input.actionType,
+        serviceName: input.serviceName,
+        title: input.title,
+        riskLevel: input.riskLevel,
+        details: input.details,
+        allowedScopes: input.allowedScopes,
+        selectedScope: 'once',
+        status: 'pending',
+      },
+    });
+    // A nudge for when the user is not looking at the app.
+    void notifyAll(input.title, `${input.serviceName} · 需要你批准`, {
+      approvalId,
+      kind: 'approval',
+    }).catch(() => undefined);
+
+    // This await is the HITL guarantee: the model cannot proceed past this
+    // point until /v1/approvals/:id/resolve fires.
+    const decision = await waitForApproval(approvalId);
+
+    const approved = decision.status === 'approved';
+    updateAgentStatus({
+      state: approved ? 'working' : 'idle',
+      statusText: approved ? '已批准，继续执行' : '操作已取消',
+      pendingApprovalCount: 0,
+    });
+
+    return {
+      approved,
+      status: decision.status,
+      scope: decision.scope,
+      approvalId,
+    };
+  },
+});
+
+export const publishArtifact = createTool({
+  id: 'publish_artifact',
+  description:
+    'Publish an interactive artifact (HTML dashboard, report, spreadsheet, document) to the user’s Library and show a card in chat.',
+  inputSchema: z.object({
+    title: z.string(),
+    type: z.enum(['interactive_web', 'spreadsheet', 'document', 'pdf', 'media']).default('interactive_web'),
+    summary: z.string().describe('One or two sentences shown on the card'),
+    htmlContent: z.string().optional().describe('Self-contained HTML for interactive_web artifacts'),
+    fileUrl: z.string().optional().describe('URL when the artifact is a hosted file'),
+    goalId: z.string().optional().describe('Attach this artifact to a goal'),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input) => {
+    // Updating an existing artifact must snapshot the old HTML, otherwise the
+    // overwrite is unrecoverable.
+    if (input.goalId) {
+      const prior = await getArtifactRow(input.goalId);
+      if (prior) {
+        await recordAction({
+          actionType: 'artifact_edit',
+          summary: `更新 Artifact「${prior.title}」`,
+          before: {
+            id: prior.id,
+            title: prior.title,
+            type: prior.type,
+            summary: prior.summary,
+            htmlContent: prior.htmlContent,
+            fileUrl: prior.fileUrl,
+            goalId: prior.goalId,
+          },
+        });
+      }
+    }
+
+    const artifactId = `artifact-${crypto.randomUUID()}`;
+    const updatedAt = new Date().toISOString();
+    await upsertArtifact({ id: artifactId, ...input });
+    pushToClients({
+      type: 'thread_message',
+      threadId: 'main',
+      messageId: `artifact-${artifactId}`,
+      parts: [
+        {
+          type: 'data-artifact-card',
+          data: { id: artifactId, updatedAt, ...input },
+        },
+      ],
+      createdAt: updatedAt,
+    });
+    return surface('artifact', { id: artifactId, updatedAt, ...input });
+  },
+});
+
+export const upsertGoalTool = createTool({
+  id: 'upsert_goal',
+  description: 'Create or update a long-running goal and its step checklist. Use for tracked objectives, not one-off tasks.',
+  inputSchema: z.object({
+    goalId: z.string().optional().describe('Provide to update an existing goal'),
+    title: z.string(),
+    progress: z.number().min(0).max(100).optional(),
+    status: z.enum(['active', 'needs_input', 'completed']).optional(),
+    scheduleLabel: z.string().optional().describe('e.g. 每周三次 · 周二/四/六'),
+    steps: z
+      .array(z.object({ text: z.string(), done: z.boolean().default(false) }))
+      .optional(),
+  }),
+  outputSchema: z.object({
+    id: z.string(),
+    title: z.string(),
+    progress: z.number(),
+    status: z.string(),
+  }),
+  execute: async (input) => {
+    const id = input.goalId ?? `goal-${crypto.randomUUID()}`;
+    if (input.goalId && input.steps) {
+      await recordAction({
+        actionType: 'goal_step',
+        summary: `更新目标「${input.title}」的步骤清单`,
+        before: { goalId: id, steps: input.steps },
+      });
+    }
+    const goal = await upsertGoal({
+      id,
+      title: input.title,
+      progress: input.progress,
+      status: input.status,
+      scheduleLabel: input.scheduleLabel,
+      steps: input.steps?.map((step, index) => ({
+        id: `${id}-s${index + 1}`,
+        text: step.text,
+        done: step.done,
+      })),
+    });
+    return { id: goal.id, title: goal.title, progress: goal.progress, status: goal.status };
+  },
+});
+
+export const createIdea = createTool({
+  id: 'create_idea',
+  description: 'Save a suggestion to the Ideas drawer space with a one-tap prompt the user can run later.',
+  inputSchema: z.object({
+    title: z.string(),
+    description: z.string(),
+    category: z.enum(['daily', 'productivity', 'finance', 'health', 'shopping']).default('productivity'),
+    isDaily: z.boolean().default(false),
+    contextHint: z.string().optional().describe('Why now, e.g. 会议间隙 · 咖啡因摄入过多'),
+    promptToRun: z.string().describe('The instruction executed if the user taps the card'),
+  }),
+  outputSchema: z.object({ ideaId: z.string() }),
+  execute: async (input) => {
+    const ideaId = `idea-${crypto.randomUUID()}`;
+    await upsertIdea({ id: ideaId, ...input });
+    return { ideaId };
+  },
+});
+
+export const publishFeed = createTool({
+  id: 'publish_feed',
+  description: 'Write a briefing edition into the Feed tab instead of spamming the chat (morning plans, evening recaps).',
+  inputSchema: z.object({
+    title: z.string(),
+    editionLabel: z.string().describe('e.g. 早安简报 · 12月8日'),
+    summaryBullets: z.array(z.string()).min(1),
+  }),
+  outputSchema: z.object({ feedId: z.string() }),
+  execute: async (input) => {
+    const feedId = `feed-${crypto.randomUUID()}`;
+    await upsertFeed({ id: feedId, ...input });
+    return { feedId };
+  },
+});
+
+/** The 4 sub-agents a plan may fan out to. */
+export const planStepAgent = z.enum(['research', 'builder', 'finance', 'android']);
+
+export const dispatchParallelPlan = createTool({
+  id: 'dispatch_parallel_plan',
+  description:
+    'Split a multi-part request into parallel lanes handled by specialized sub-agents (research / builder / finance / android) and stream a live plan card.',
+  inputSchema: z.object({
+    goalSummary: z.string().describe('The overall objective in one sentence'),
+    tasks: z
+      .array(
+        z.object({
+          title: z.string(),
+          assignedAgent: planStepAgent,
+          prompt: z.string().describe('Self-contained instruction for that sub-agent'),
+          dependsOn: z.array(z.string()).optional(),
+        }),
+      )
+      .min(1)
+      .max(6),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input, context) => {
+    const plan = await publishParallelPlan(planFromInput(input, threadFrom(context)));
+    return surface('parallel_plan', {
+      planId: plan.planId,
+      threadId: plan.threadId,
+      goalSummary: plan.goalSummary,
+      tasks: plan.tasks,
+      updatedAt: plan.updatedAt,
+    });
+  },
+});
+
+export const proposeUserWorkflow = createTool({
+  id: 'propose_user_workflow',
+  description:
+    'Propose a user-authored automation from a natural-language instruction (e.g. "every morning at 8 check bills and weather"). Returns a preview card; the automation only starts after the user enables it.',
+  inputSchema: z.object({
+    name: z.string(),
+    description: z.string(),
+    trigger: z.object({
+      type: z.enum(['cron', 'context_event', 'manual']),
+      cronExpr: z.string().optional(),
+      eventType: z.string().optional(),
+      condition: z.string().optional(),
+      humanLabel: z.string(),
+    }),
+    steps: z
+      .array(
+        z.object({
+          label: z.string(),
+          agentOrTool: z.string(),
+          requiresApproval: z.boolean().default(false),
+          prompt: z.string().optional(),
+        }),
+      )
+      .min(1),
+    outputSurface: z.enum(['feed', 'chat_proactive', 'artifact']).default('feed'),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input) => {
+    const workflow = await createWorkflowFromProposal(input);
+    return surface('workflow_proposal', {
+      id: workflow.id,
+      name: workflow.name,
+      description: workflow.description,
+      trigger: workflow.trigger,
+      steps: workflow.steps,
+      outputSurface: workflow.outputSurface,
+      enabled: false,
+    });
+  },
+});
+
+/** Lets the supervisor run a user-crystallized skill on demand. */
+export const runUserSkill = createTool({
+  id: 'run_user_skill',
+  description:
+    'Run one of the user’s own crystallized skills by its slash command, following its stored instructions.',
+  inputSchema: z.object({
+    slashCommand: z.string().describe('e.g. /出差准备'),
+    context: z.string().optional().describe('Any extra details the user just gave'),
+  }),
+  outputSchema: z.object({ found: z.boolean(), name: z.string(), instructions: z.string() }),
+  execute: async (input) => {
+    const { getSkillByCommand, touchSkillUsage } = await import('../../services/skillCrystallizer.js');
+    const skill = await getSkillByCommand(input.slashCommand);
+    if (!skill || skill.status !== 'active') {
+      return { found: false, name: input.slashCommand, instructions: '该技能不存在或未启用。' };
+    }
+    await touchSkillUsage(skill.id);
+    return {
+      found: true,
+      name: skill.name,
+      instructions: [
+        skill.instructionsMd,
+        input.context ? '\n本次补充信息：' + input.context : '',
+      ].join('\n'),
+    };
+  },
+});
+
+export const uiTools = {
+  request_user_approval: requestUserApproval,
+  publish_artifact: publishArtifact,
+  upsert_goal: upsertGoalTool,
+  create_idea: createIdea,
+  publish_feed: publishFeed,
+  dispatch_parallel_plan: dispatchParallelPlan,
+  propose_user_workflow: proposeUserWorkflow,
+  run_user_skill: runUserSkill,
+};

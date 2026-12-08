@@ -1,0 +1,303 @@
+import { Hono } from 'hono';
+import type { HonoBindings, HonoVariables } from '@mastra/hono';
+
+import {
+  createThread,
+  deleteThread,
+  getMessage,
+  listApprovals,
+  listArtifacts,
+  listFeed,
+  listGoals,
+  listIdeas,
+  listMessageChunksAfter,
+  listMessages,
+  listThreads,
+  markFeedRead,
+  patchGoal,
+  patchIdea,
+  resolveApproval,
+  updateThread,
+  upsertArtifact,
+  upsertFeed,
+  upsertGoal,
+  upsertIdea,
+} from '../storage/spaces.js';
+import { getApproval } from '../storage/spaces.js';
+import { settleApproval } from '../services/approvalBroker.js';
+import { pushToClients } from '../services/serverPush.js';
+import { getLiveSnapshot } from '../services/liveContext.js';
+import { getAgentStatus, updateAgentStatus } from '../services/agentStatus.js';
+import { readProactivity, writeProactivity } from '../services/proactiveSettings.js';
+
+const spaces = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
+
+const userScope = (c: { req: { query: (key: string) => string | undefined } }): string =>
+  c.req.query('resourceId') ?? 'owner';
+
+// ---------------------------------------------------------------------------
+// Threads
+// ---------------------------------------------------------------------------
+
+spaces.get('/threads', async (c) => c.json({ threads: await listThreads() }));
+
+spaces.post('/threads', async (c) => {
+  const body = await c.req.json<{ id?: string; title?: string }>().catch(() => ({}) as Record<string, unknown>);
+  return c.json(await createThread(body), 201);
+});
+
+spaces.patch('/threads/:id', async (c) => {
+  const body = await c.req.json<{ title?: string; status?: 'idle' | 'running' | 'waiting' }>().catch(() => ({}) as Record<string, unknown>);
+  const updated = await updateThread(c.req.param('id'), body);
+  if (!updated) return c.json({ error: 'thread not found' }, 404);
+  return c.json(updated);
+});
+
+spaces.delete('/threads/:id', async (c) => {
+  await deleteThread(c.req.param('id'));
+  return c.body(null, 204);
+});
+
+// ---------------------------------------------------------------------------
+// Messages (+ resume protocol)
+// ---------------------------------------------------------------------------
+
+spaces.get('/messages', async (c) => {
+  const threadId = c.req.query('threadId') ?? 'main';
+  const messages = await listMessages({
+    threadId,
+    before: c.req.query('before'),
+    limit: Number(c.req.query('limit') ?? 30),
+  });
+  return c.json({ messages });
+});
+
+spaces.get('/messages/:id/resume', async (c) => {
+  const id = c.req.param('id');
+  const afterSeq = Number(c.req.query('afterSeq') ?? 0);
+  const message = await getMessage(id);
+  if (!message) return c.json({ error: 'message not found' }, 404);
+  const chunks = await listMessageChunksAfter(id, afterSeq);
+  return c.json({
+    message: {
+      id: message.id,
+      threadId: message.threadId,
+      role: message.role,
+      status: message.status,
+      seq: message.seq,
+      parts: message.parts,
+    },
+    chunks,
+    done: message.status !== 'streaming',
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+spaces.get('/approvals', async (c) => {
+  const status = c.req.query('status') as 'pending' | 'approved' | 'rejected' | 'expired' | undefined;
+  return c.json({ approvals: await listApprovals(status) });
+});
+
+spaces.post('/approvals/:id/resolve', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req
+    .json<{ status?: 'approved' | 'rejected'; scope?: 'once' | 'task' | 'always' }>()
+    .catch(
+      () =>
+        ({}) as {
+          status?: 'approved' | 'rejected';
+          scope?: 'once' | 'task' | 'always';
+        },
+    );
+  if (body.status !== 'approved' && body.status !== 'rejected') {
+    return c.json({ error: 'status must be approved or rejected' }, 400);
+  }
+
+  const approval = await getApproval(id);
+  if (!approval) return c.json({ error: 'approval not found' }, 404);
+  if (approval.status !== 'pending') {
+    return c.json({ approval, alreadyResolved: true });
+  }
+
+  const resolved = await resolveApproval({
+    id,
+    status: body.status,
+    scope: body.scope ?? 'once',
+  });
+  const scope = body.scope ?? 'once';
+  // This is what actually unblocks the suspended tool call.
+  const resumed = settleApproval(id, body.status, scope);
+
+  pushToClients({ type: 'approval_resolved', approvalId: id, status: body.status });
+  updateAgentStatus({
+    pendingApprovalCount: Math.max(0, getAgentStatus().pendingApprovalCount - 1),
+    state: getAgentStatus().pendingApprovalCount <= 1 ? 'working' : 'waiting_approval',
+    statusText: body.status === 'approved' ? '已批准，继续执行' : '已拒绝该操作',
+  });
+  if (approval.threadId) {
+    pushToClients({
+      type: 'thread_message',
+      threadId: approval.threadId,
+      messageId: `${id}-resolved`,
+      parts: [
+        {
+          type: 'data-approval-result',
+          data: { approvalId: id, status: body.status, scope },
+        },
+      ],
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return c.json({ approval: resolved, resumed });
+});
+
+// ---------------------------------------------------------------------------
+// Ideas / Goals / Feed / Library
+// ---------------------------------------------------------------------------
+
+spaces.get('/ideas', async (c) => {
+  const status = c.req.query('status') as 'active' | 'dismissed' | 'executed' | undefined;
+  return c.json({ items: await listIdeas(status) });
+});
+
+spaces.post('/ideas', async (c) => {
+  const body = await c.req.json<{
+    id?: string;
+    title?: string;
+    description?: string;
+    category?: 'daily' | 'productivity' | 'finance' | 'health' | 'shopping';
+    isDaily?: boolean;
+    contextHint?: string;
+    promptToRun?: string;
+  }>();
+  if (!body.title) return c.json({ error: 'title is required' }, 400);
+  const idea = await upsertIdea({
+    id: body.id ?? `idea-${crypto.randomUUID()}`,
+    title: body.title,
+    description: body.description ?? '',
+    category: body.category ?? 'productivity',
+    isDaily: body.isDaily ?? false,
+    contextHint: body.contextHint,
+    promptToRun: body.promptToRun ?? body.title,
+  });
+  return c.json(idea, 201);
+});
+
+spaces.patch('/ideas/:id', async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as Record<string, unknown>);
+  const updated = await patchIdea(c.req.param('id'), body as never);
+  if (!updated) return c.json({ error: 'idea not found or empty patch' }, 404);
+  return c.json(updated);
+});
+
+spaces.get('/goals', async (c) => c.json({ items: await listGoals() }));
+
+spaces.post('/goals', async (c) => {
+  const body = await c.req.json<{
+    id?: string;
+    title?: string;
+    progress?: number;
+    status?: 'active' | 'needs_input' | 'completed';
+    scheduleLabel?: string;
+    steps?: Array<{ id?: string; text: string; done?: boolean }>;
+  }>();
+  if (!body.title) return c.json({ error: 'title is required' }, 400);
+  const goalId = body.id ?? `goal-${crypto.randomUUID()}`;
+  const goal = await upsertGoal({
+    id: goalId,
+    title: body.title,
+    progress: body.progress ?? 0,
+    status: body.status ?? 'active',
+    scheduleLabel: body.scheduleLabel,
+    steps: (body.steps ?? []).map((step, index) => ({
+      id: step.id ?? `${goalId}-s${index + 1}`,
+      text: step.text,
+      done: Boolean(step.done),
+    })),
+  });
+  return c.json(goal, 201);
+});
+
+spaces.patch('/goals/:id', async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as Record<string, unknown>);
+  const updated = await patchGoal(c.req.param('id'), body as never);
+  if (!updated) return c.json({ error: 'goal not found or empty patch' }, 404);
+  return c.json(updated);
+});
+
+spaces.get('/feed', async (c) => c.json({ items: await listFeed(Number(c.req.query('limit') ?? 30)) }));
+
+spaces.post('/feed', async (c) => {
+  const body = await c.req.json<{
+    id?: string;
+    title?: string;
+    editionLabel?: string;
+    summaryBullets?: string[];
+  }>();
+  if (!body.title) return c.json({ error: 'title is required' }, 400);
+  const edition = await upsertFeed({
+    id: body.id ?? `feed-${crypto.randomUUID()}`,
+    title: body.title,
+    editionLabel: body.editionLabel ?? new Date().toISOString().slice(0, 10),
+    summaryBullets: body.summaryBullets ?? [],
+  });
+  return c.json(edition, 201);
+});
+
+spaces.patch('/feed/:id', async (c) => {
+  const body = await c.req.json<{ isRead?: boolean }>().catch(() => ({}) as { isRead?: boolean });
+  await markFeedRead(c.req.param('id'), body.isRead ?? true);
+  return c.json({ ok: true });
+});
+
+spaces.get('/library', async (c) => {
+  return c.json({ items: await listArtifacts(c.req.query('goalId')) });
+});
+
+spaces.post('/artifacts', async (c) => {
+  const body = await c.req.json<{
+    id?: string;
+    title?: string;
+    type?: 'interactive_web' | 'spreadsheet' | 'document' | 'pdf' | 'media';
+    summary?: string;
+    htmlContent?: string;
+    fileUrl?: string;
+    goalId?: string;
+  }>();
+  if (!body.title) return c.json({ error: 'title is required' }, 400);
+  const artifact = await upsertArtifact({
+    id: body.id ?? `artifact-${crypto.randomUUID()}`,
+    title: body.title,
+    type: body.type ?? 'document',
+    summary: body.summary ?? '',
+    htmlContent: body.htmlContent,
+    fileUrl: body.fileUrl,
+    goalId: body.goalId,
+  });
+  return c.json(artifact, 201);
+});
+
+// ---------------------------------------------------------------------------
+// Context / proactivity / status passthroughs
+// ---------------------------------------------------------------------------
+
+spaces.get('/context/snapshot', (c) => c.json(getLiveSnapshot() ?? {}));
+
+spaces.get('/proactivity', async (c) => c.json(await readProactivity(userScope(c))));
+
+spaces.post('/proactivity', async (c) => {
+  const body = await c.req
+    .json<{
+      level?: 'off' | 'urgent_only' | 'balanced' | 'proactive';
+      quietHours?: { enabled?: boolean; start?: string; end?: string };
+    }>()
+    .catch(() => ({}) as { level?: 'off' | 'urgent_only' | 'balanced' | 'proactive'; quietHours?: { enabled?: boolean; start?: string; end?: string } });
+  if (!body.level) return c.json({ error: 'level is required' }, 400);
+  return c.json(await writeProactivity(userScope(c), body.level, body.quietHours));
+});
+
+export default spaces;

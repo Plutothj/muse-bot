@@ -1,30 +1,52 @@
-
 import { Mastra } from '@mastra/core/mastra';
 import { PinoLogger } from '@mastra/loggers';
 import { LibSQLStore } from '@mastra/libsql';
-import { DuckDBStore } from "@mastra/duckdb";
+import { DuckDBStore } from '@mastra/duckdb';
 import { MastraCompositeStore } from '@mastra/core/storage';
-import { Observability, MastraStorageExporter, MastraPlatformExporter, SensitiveDataFilter } from '@mastra/observability';
-import { weatherWorkflow } from './workflows/weather-workflow.js';
-import { weatherAgent } from './agents/weather-agent.js';
-import { museAgent } from './agents/muse-agent.js';
+import {
+  Observability,
+  MastraStorageExporter,
+  MastraPlatformExporter,
+  SensitiveDataFilter,
+} from '@mastra/observability';
 
+import { museAgent } from './agents/muse-agent.js';
+import {
+  androidSubAgent,
+  builderSubAgent,
+  financeSubAgent,
+  researchSubAgent,
+} from './agents/sub-agents.js';
+import { weatherAgent } from './agents/weather-agent.js';
+import { weatherWorkflow } from './workflows/weather-workflow.js';
 
 export const mastra = new Mastra({
   workflows: { weatherWorkflow },
-  agents: { weatherAgent, museAgent },
+  agents: {
+    museAgent,
+    weatherAgent,
+    // Specialist lanes used by dispatch_parallel_plan.
+    researchSubAgent,
+    builderSubAgent,
+    financeSubAgent,
+    androidSubAgent,
+  },
   storage: new MastraCompositeStore({
     id: 'composite-storage',
     default: new LibSQLStore({
-      id: "mastra-storage",
+      id: 'mastra-storage',
       // Uses a hosted database when deployed (mastra env db create --kind turso),
       // and a local file during development.
-      url: process.env.TURSO_DATABASE_URL ?? "file:./mastra.db",
+      url: process.env.TURSO_DATABASE_URL ?? 'file:./mastra.db',
       authToken: process.env.TURSO_AUTH_TOKEN,
     }),
     domains: {
-      observability: await new DuckDBStore().getStore('observability'),
-    }
+      // DuckDB takes an exclusive file lock, so a second process (test run,
+      // second dev server) must point at its own path.
+      observability: await new DuckDBStore({
+        path: process.env.MASTRA_DUCKDB_PATH ?? 'mastra.duckdb',
+      }).getStore('observability'),
+    },
   }),
   logger: new PinoLogger({
     name: 'Mastra',

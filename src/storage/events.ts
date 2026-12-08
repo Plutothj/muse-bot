@@ -1,41 +1,20 @@
-import { createClient } from '@libsql/client';
+import { and, desc, eq } from 'drizzle-orm';
 
-const dbUrl = process.env.EVENTS_DB_URL ?? process.env.KNOWLEDGE_DB_URL ?? 'file:./knowledge.db';
-const client = createClient({ url: dbUrl });
+import { db } from '../db/index.js';
+import { deviceTokens, liveSnapshots, notificationEvents } from '../db/schema.js';
 
-await client.execute(`
-  CREATE TABLE IF NOT EXISTS device_tokens (
-    token TEXT PRIMARY KEY,
-    platform TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  )
-`);
-
-await client.execute(`
-  CREATE TABLE IF NOT EXISTS notification_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,
-    reference TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  )
-`);
+// Tables are created in schema.ts at boot; this module only reads/writes.
 
 export async function registerDevice(token: string, platform: string): Promise<void> {
-  await client.execute({
-    sql: `INSERT INTO device_tokens (token, platform, created_at) VALUES (?, ?, ?)
-          ON CONFLICT(token) DO UPDATE SET platform = excluded.platform`,
-    args: [token, platform, new Date().toISOString()],
-  });
+  await db
+    .insert(deviceTokens)
+    .values({ token, platform, createdAt: new Date().toISOString() })
+    .onConflictDoUpdate({ target: deviceTokens.token, set: { platform } });
 }
 
 export async function listDevices(): Promise<Array<{ token: string; platform: string }>> {
-  const result = await client.execute('SELECT token, platform FROM device_tokens');
-  return result.rows.map((row) => ({
-    token: String(row.token),
-    platform: String(row.platform),
-  }));
+  const rows = await db.select({ token: deviceTokens.token, platform: deviceTokens.platform }).from(deviceTokens);
+  return rows.map((row) => ({ token: row.token, platform: row.platform }));
 }
 
 export async function recordEvent(input: {
@@ -44,10 +23,12 @@ export async function recordEvent(input: {
   title: string;
   body: string;
 }): Promise<void> {
-  await client.execute({
-    sql: `INSERT INTO notification_events (kind, reference, title, body, created_at)
-          VALUES (?, ?, ?, ?, ?)`,
-    args: [input.kind, input.reference, input.title, input.body, new Date().toISOString()],
+  await db.insert(notificationEvents).values({
+    kind: input.kind,
+    reference: input.reference,
+    title: input.title,
+    body: input.body,
+    createdAt: new Date().toISOString(),
   });
 }
 
@@ -78,3 +59,48 @@ export async function notifyAll(
   await recordEvent({ kind: 'push', reference: 'broadcast', title, body });
   return { sent };
 }
+
+/** Latest notification-ish events, used by the activity console fallback. */
+export async function listRecentEvents(limit = 50) {
+  const rows = await db
+    .select()
+    .from(notificationEvents)
+    .orderBy(desc(notificationEvents.createdAt))
+    .limit(Math.min(Math.max(limit, 1), 200));
+  return rows.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    reference: row.reference,
+    title: row.title,
+    body: row.body,
+    createdAt: row.createdAt,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Live snapshot persistence
+// ---------------------------------------------------------------------------
+
+export async function readSnapshot(userId = 'owner'): Promise<Record<string, unknown> | null> {
+  const rows = await db
+    .select({ snapshot: liveSnapshots.snapshot })
+    .from(liveSnapshots)
+    .where(eq(liveSnapshots.userId, userId));
+  return rows[0]?.snapshot ?? null;
+}
+
+export async function writeSnapshot(
+  snapshot: Record<string, unknown>,
+  userId = 'owner',
+): Promise<void> {
+  const updatedAt = new Date().toISOString();
+  await db
+    .insert(liveSnapshots)
+    .values({ userId, snapshot, updatedAt })
+    .onConflictDoUpdate({
+      target: liveSnapshots.userId,
+      set: { snapshot, updatedAt },
+    });
+}
+
+export { and, eq };

@@ -3,6 +3,17 @@ import { RequestContext } from '@mastra/core/request-context';
 import { createUIMessageStream, createUIMessageStreamResponse } from 'ai';
 
 import { getLiveSnapshot } from './liveContext.js';
+import { getAgentStatus, updateAgentStatus } from './agentStatus.js';
+import {
+  appendMessageChunk,
+  createMessage,
+  finalizeMessage,
+  touchThread,
+} from '../storage/spaces.js';
+import { accountTokens, finishRun, registerRun, TIER_LIMITS } from './runRegistry.js';
+import { guardFor, releaseGuard } from './loopGuard.js';
+import { recordUsage, usageFromChunk } from './tokenBudget.js';
+import { recordTrace } from './skillCrystallizer.js';
 
 function nextEventMinutes(startAt?: string): number | string {
   if (!startAt) return '—';
@@ -46,57 +57,336 @@ function extractPrompt(messages: unknown): string {
     .trim();
 }
 
+/** Human labels for the progress chip shown above the stream. */
+const TOOL_LABELS: Record<string, string> = {
+  request_user_approval: '等待你的审批',
+  publish_artifact: '生成 Artifact',
+  upsert_goal: '更新目标进度',
+  create_idea: '记录新想法',
+  publish_feed: '写入简报',
+  call_android_device: '调用手机能力',
+  dispatch_parallel_plan: '并行推进任务',
+  propose_user_workflow: '创建自动化流程',
+};
+
+export function toolLabel(name: string): string {
+  return TOOL_LABELS[name] ?? name;
+}
+
+type MastraChunk = {
+  type: string;
+  payload?: Record<string, unknown>;
+  textDelta?: string;
+  data?: unknown;
+  id?: string;
+  [key: string]: unknown;
+};
+
+/**
+ * Converts one Mastra full-stream chunk into zero or more AI SDK UI chunks.
+ *
+ * A tool may return `{ __uiSurface, payload }` to request a rich card; that
+ * envelope becomes a `data-*` part so `useChat()` can render it inline.
+ */
+export function translateChunk(chunk: MastraChunk, textId: string): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+
+  switch (chunk.type) {
+    case 'text-delta': {
+      const delta = (chunk.payload?.text as string | undefined) ?? chunk.textDelta;
+      if (delta) out.push({ type: 'text-delta', id: textId, delta });
+      break;
+    }
+    case 'text-start':
+    case 'text-end':
+      break;
+
+    case 'tool-call': {
+      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const toolCallId = String(chunk.payload?.toolCallId ?? '');
+      out.push({
+        type: 'data-tool-progress',
+        data: { toolCallId, toolName, label: toolLabel(toolName), status: 'running' },
+      });
+      break;
+    }
+
+    case 'tool-result': {
+      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const toolCallId = String(chunk.payload?.toolCallId ?? '');
+      const result = chunk.payload?.result as Record<string, unknown> | undefined;
+      out.push({
+        type: 'data-tool-progress',
+        data: { toolCallId, toolName, label: toolLabel(toolName), status: 'done' },
+      });
+
+      const surface = result?.__uiSurface;
+      const payload = (result?.payload ?? {}) as Record<string, unknown>;
+      if (surface === 'approval') out.push({ type: 'data-approval-request', data: payload });
+      else if (surface === 'artifact') out.push({ type: 'data-artifact-card', data: payload });
+      else if (surface === 'a2ui') out.push({ type: 'data-a2ui', data: payload });
+      else if (surface === 'workflow_proposal') out.push({ type: 'data-workflow-proposal', data: payload });
+      else if (surface === 'parallel_plan') out.push({ type: 'data-parallel-plan', data: payload });
+      break;
+    }
+
+    case 'tool-error':
+    case 'tool-output-denied': {
+      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const toolCallId = String(chunk.payload?.toolCallId ?? '');
+      const error = chunk.payload?.error;
+      out.push({
+        type: 'data-tool-progress',
+        data: {
+          toolCallId,
+          toolName,
+          label: toolLabel(toolName),
+          status: 'error',
+          error: error instanceof Error ? error.message : String(error ?? '执行失败'),
+        },
+      });
+      break;
+    }
+
+    case 'error': {
+      const error = chunk.payload?.error;
+      out.push({
+        type: 'error',
+        errorText: error instanceof Error ? error.message : String(error ?? 'agent failed'),
+      });
+      break;
+    }
+
+    default:
+      // Chunks written via writer.custom() already carry a `data-*` type.
+      if (chunk.type.startsWith('data-')) {
+        out.push({ type: chunk.type, data: chunk.data ?? chunk.payload, id: chunk.id });
+      }
+      break;
+  }
+
+  return out;
+}
+
+/** Rebuilds the persisted UIMessage parts from the forwarded chunks. */
+class MessageAssembler {
+  readonly parts: Array<Record<string, unknown>> = [];
+  private textBuffer = '';
+
+  push(chunk: Record<string, unknown>): void {
+    if (chunk.type === 'text-delta') {
+      this.textBuffer += String(chunk.delta ?? '');
+      return;
+    }
+    if (chunk.type === 'text-end') {
+      this.flushText();
+      return;
+    }
+    if (chunk.type === 'text-start') return;
+    this.parts.push(chunk);
+  }
+
+  flushText(): void {
+    if (!this.textBuffer) return;
+    this.parts.push({ type: 'text', text: this.textBuffer });
+    this.textBuffer = '';
+  }
+}
+
 export async function chatStreamHandler(c: Context) {
   const body = await c.req.json<{
     messages?: unknown;
     message?: string;
     threadId?: string;
     resourceId?: string;
+    messageId?: string;
   }>();
 
   const prompt = body.message?.trim() || extractPrompt(body.messages);
   if (!prompt) return c.json({ error: 'message is required' }, 400);
 
+  const threadId = body.threadId ?? 'main';
+  const resourceId = body.resourceId ?? 'owner';
+  const assistantMessageId = body.messageId ?? `msg-${crypto.randomUUID()}`;
+  const textId = `txt-${Date.now()}`;
+
+  // Budgeted, cancellable run: the phone's stop button and the token ceiling
+  // both go through this AbortController.
+  const run = registerRun({ threadId, tier: 'standard', label: prompt.slice(0, 60) });
+  const loopGuard = guardFor(run.runId);
+  const limits = TIER_LIMITS[run.tier];
+  let abortReason: string | null = null;
+  // Tool chain of this turn, mined nightly for skill crystallization.
+  const toolSequence: string[] = [];
+
   const { mastra } = await import('../mastra/index.js');
   const agent = mastra.getAgent('museAgent');
   const contextPatch = promptContextFromSnapshot(getLiveSnapshot());
 
+  // Persist both sides before streaming so a mid-stream reconnect always has a
+  // row to resume from.
+  await createMessage({
+    id: `${assistantMessageId}-user`,
+    threadId,
+    role: 'user',
+    parts: [{ type: 'text', text: prompt }],
+    status: 'done',
+  });
+  await createMessage({
+    id: assistantMessageId,
+    threadId,
+    role: 'assistant',
+    parts: [],
+    status: 'streaming',
+  });
+  await touchThread(threadId, 'running');
+  updateAgentStatus({
+    state: 'working',
+    statusText: '思考中…',
+    activeTaskCount: getAgentStatus().activeTaskCount + 1,
+  });
+
+  let seq = 0;
+  let persistQueue: Promise<void> = Promise.resolve();
+
+  const persistChunk = (chunk: Record<string, unknown>) => {
+    seq += 1;
+    const atSeq = seq;
+    persistQueue = persistQueue
+      .then(() => appendMessageChunk(assistantMessageId, atSeq, chunk))
+      .catch((error) => console.warn('[chatStream] chunk persist failed', error));
+  };
+
   const stream = createUIMessageStream({
     execute: async ({ writer }) => {
-      const textId = `txt-${Date.now()}`;
+      const assembler = new MessageAssembler();
       writer.write({ type: 'text-start', id: textId });
+      persistChunk({ type: 'text-start', id: textId });
 
       try {
         const requestContext = new RequestContext();
         if (contextPatch) requestContext.set('museContext', contextPatch);
+        requestContext.set('threadId', threadId);
+        // Gives the memory retriever the current question to score against.
+        requestContext.set('memoryQuery', prompt);
 
         const result = await agent.stream(prompt, {
-          memory: {
-            thread: body.threadId ?? 'main',
-            resource: body.resourceId ?? 'owner',
-          },
+          memory: { thread: threadId, resource: resourceId },
           requestContext,
+          maxSteps: limits.maxSteps,
+          abortSignal: run.controller.signal,
+          // Step guard: stop retrying, and force a summary on the last step
+          // instead of ending with a half-finished tool loop.
+          onIterationComplete: ({ iteration, toolCalls }: { iteration: number; toolCalls: Array<{ name: string; args: Record<string, unknown> }> }) => {
+            for (const call of toolCalls) {
+              const verdict = loopGuard.beforeToolCall(call.name, call.args);
+              if (verdict.blocked) {
+                return { continue: false, feedback: verdict.reason };
+              }
+            }
+
+            if (iteration >= limits.maxSteps - 1) {
+              return {
+                continue: false,
+                feedback:
+                  '已达本次任务最大工具步数，请立即基于现有结果向用户汇报进展，或明确指出需要人工协助的地方。',
+              };
+            }
+            return undefined;
+          },
         } as never);
 
-        for await (const chunk of result.fullStream as AsyncIterable<{
-          type: string;
-          payload?: { text?: string };
-          textDelta?: string;
-        }>) {
-          if (chunk.type === 'text-delta') {
-            const delta = chunk.payload?.text ?? chunk.textDelta;
-            if (delta) writer.write({ type: 'text-delta', id: textId, delta });
+        for await (const chunk of result.fullStream as AsyncIterable<MastraChunk>) {
+          // Usage + tool outcome accounting happens on the raw stream so the
+          // numbers match what the provider actually billed.
+          if (chunk.type === 'step-finish') {
+            const usage = usageFromChunk(chunk);
+            void recordUsage(usage).catch((error) =>
+              console.warn('[chatStream] usage record failed', error),
+            );
+            const budget = accountTokens(run.runId, usage.inputTokens + usage.outputTokens);
+            if (budget.exceeded) abortReason = 'TOKEN_BUDGET_EXCEEDED';
+          }
+
+          if (chunk.type === 'tool-result') {
+            const toolName = String(chunk.payload?.toolName ?? 'tool');
+            toolSequence.push(toolName);
+            loopGuard.recordToolResult(toolName, true);
+          }
+          if (chunk.type === 'tool-error') {
+            loopGuard.recordToolResult(String(chunk.payload?.toolName ?? 'tool'), false);
+          }
+
+          for (const part of translateChunk(chunk, textId)) {
+            writer.write(part as never);
+            assembler.push(part);
+            // Storing every forwarded chunk is what powers /resume.
+            if (part.type !== 'error') persistChunk(part);
           }
         }
       } catch (error) {
-        writer.write({
-          type: 'error',
-          errorText: error instanceof Error ? error.message : 'agent failed',
-        });
+        const reason = run.controller.signal.aborted
+          ? String((run.controller.signal.reason as Error)?.message ?? abortReason ?? 'ABORTED')
+          : '';
+        const message = reason
+          ? reason === 'TOKEN_BUDGET_EXCEEDED'
+            ? '本次任务超出单次 Token 预算，已中止。可以把任务拆小一些再试。'
+            : reason === 'RUN_TIMEOUT'
+              ? '本次任务超时，已中止。'
+              : reason === 'USER_ABORTED'
+                ? '已按你的要求停止生成。'
+                : `已中止：${reason}`
+          : error instanceof Error
+            ? error.message
+            : 'agent failed';
+        writer.write({ type: 'error', errorText: message });
+        assembler.push({ type: 'error', errorText: message });
       } finally {
         writer.write({ type: 'text-end', id: textId });
+        assembler.push({ type: 'text-end' });
+        assembler.flushText();
+
+        await persistQueue;
+        await finalizeMessage({
+          id: assistantMessageId,
+          parts: assembler.parts,
+          status: 'done',
+          seq,
+        });
+        await touchThread(threadId, 'idle');
+
+        // Memory extraction runs after the user already has the reply: it must
+        // never add latency, and a failure here must stay invisible.
+        const finalText = assembler.parts
+          .filter((part) => part.type === 'text')
+          .map((part) => String(part.text ?? ''))
+          .join('');
+        if (toolSequence.length >= 2) {
+          void recordTrace({
+            threadId,
+            intentSummary: prompt,
+            toolSequence,
+          }).catch((error) => console.warn('[chatStream] trace record failed', error));
+        }
+
+        void import('./memoryExtractor.js')
+          .then(({ extractMemory }) =>
+            extractMemory({ userText: prompt, assistantText: finalText, threadId }),
+          )
+          .catch((error) => console.warn('[chatStream] memory extraction failed', error));
+
+        finishRun(run.runId);
+        releaseGuard(run.runId);
+
+        const status = getAgentStatus();
+        updateAgentStatus({
+          state: status.pendingApprovalCount > 0 ? 'waiting_approval' : 'idle',
+          statusText: status.pendingApprovalCount > 0 ? '等待你的批准' : '在线 · 随时待命',
+          activeTaskCount: Math.max(0, status.activeTaskCount - 1),
+        });
       }
     },
+    onError: (error) => (error instanceof Error ? error.message : 'agent failed'),
   });
 
   const response = createUIMessageStreamResponse({ stream });
@@ -112,6 +402,10 @@ export async function chatStreamHandler(c: Context) {
     response.headers.set('Access-Control-Allow-Credentials', 'true');
     response.headers.append('Vary', 'Origin');
   }
+  // The client needs the id to resume this exact message, and the run id to
+  // abort it from the stop button.
+  response.headers.set('X-Muse-Message-Id', assistantMessageId);
+  response.headers.set('X-Muse-Run-Id', run.runId);
 
   return response;
 }

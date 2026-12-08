@@ -1,5 +1,7 @@
 export type ActivityType = 'stationary' | 'walking' | 'running' | 'cycling' | 'automotive' | 'unknown';
 
+export type ProactivityLevel = 'off' | 'urgent_only' | 'balanced' | 'proactive';
+
 export type PlaceSemanticTag = 'home' | 'office' | 'gym' | 'supermarket' | 'transit' | 'custom' | 'unknown';
 
 export type LiveContextSnapshot = {

@@ -1,6 +1,8 @@
 import type { ContextEventEnvelope, LiveContextSnapshot } from '../types/context.js';
 import { recordEvent } from '../storage/events.js';
-import { setLiveSnapshot } from './liveContext.js';
+import { getLiveSnapshot, setLiveSnapshot } from './liveContext.js';
+import { evaluateAndDeliver } from './proactiveDelivery.js';
+import { pushToClients } from './serverPush.js';
 
 function merge(current: LiveContextSnapshot | null, delta: LiveContextSnapshot): LiveContextSnapshot {
   return {
@@ -17,11 +19,23 @@ function merge(current: LiveContextSnapshot | null, delta: LiveContextSnapshot):
 
 const seen = new Set<string>();
 
-export async function ingestContextEvents(
-  events: ContextEventEnvelope[],
-): Promise<{ accepted: number; deduped: number }> {
+export type IngestResult = {
+  accepted: number;
+  deduped: number;
+  deliveries: Array<{ eventId: string; delivered: string; tier: number; reason?: string }>;
+};
+
+/**
+ * Accepts a batch of device context events: persists them, merges the snapshot
+ * delta, and runs each through the proactive gate.
+ *
+ * Deduplication is in-memory by eventId; the device retries on reconnect, so
+ * the same event arriving twice must not double-trigger a notification.
+ */
+export async function ingestContextEvents(events: ContextEventEnvelope[]): Promise<IngestResult> {
   let accepted = 0;
   let deduped = 0;
+  const deliveries: IngestResult['deliveries'] = [];
 
   for (const event of events) {
     if (!event?.eventId || seen.has(event.eventId)) {
@@ -31,9 +45,10 @@ export async function ingestContextEvents(
     seen.add(event.eventId);
     if (seen.size > 2000) seen.clear();
 
-    const merged = merge(null, event.snapshotDelta ?? {});
-    const { getLiveSnapshot } = await import('./liveContext.js');
-    setLiveSnapshot(merge(getLiveSnapshot(), merged));
+    if (event.snapshotDelta && Object.keys(event.snapshotDelta).length > 0) {
+      setLiveSnapshot(merge(getLiveSnapshot(), event.snapshotDelta));
+      pushToClients({ type: 'context_snapshot', snapshot: event.snapshotDelta });
+    }
 
     await recordEvent({
       kind: event.type,
@@ -42,7 +57,19 @@ export async function ingestContextEvents(
       body: JSON.stringify(event.payload ?? {}),
     });
     accepted += 1;
+
+    try {
+      const outcome = await evaluateAndDeliver(event);
+      deliveries.push({
+        eventId: event.eventId,
+        delivered: outcome.delivered,
+        tier: outcome.decision.tier,
+        reason: outcome.decision.reason,
+      });
+    } catch (error) {
+      console.warn(`[contextIngest] proactive delivery failed for ${event.type}`, error);
+    }
   }
 
-  return { accepted, deduped };
+  return { accepted, deduped, deliveries };
 }

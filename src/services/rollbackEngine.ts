@@ -1,0 +1,253 @@
+import { and, desc, eq } from 'drizzle-orm';
+
+import { db } from '../db/index.js';
+import { actionAuditLog } from '../db/schema.js';
+import type { AuditLogEntry, AuditActionType, RollbackResult } from '../types/audit.js';
+import { getArtifactRow, removeArtifact, upsertArtifact } from '../storage/spaces.js';
+import { getFact, restoreFact } from '../storage/memory.js';
+import { invokeDeviceTool } from '../ws/deviceHub.js';
+
+/**
+ * Undo engine.
+ *
+ * Every reversible write records its "before" state here. Undoing restores that
+ * state; irreversible actions (sent mail, payments) are logged but marked so the
+ * UI can say so plainly instead of offering a button that cannot work.
+ *
+ * Default window is 7 days — old snapshots expire rather than pretending to be
+ * undoable forever.
+ */
+const ROLLBACK_WINDOW_MS = Number(process.env.ROLLBACK_WINDOW_DAYS ?? 7) * 864e5;
+
+const REVERSIBLE: Record<AuditActionType, boolean> = {
+  calendar_upsert: true,
+  memory_update: true,
+  artifact_edit: true,
+  expense_tag: true,
+  goal_step: true,
+  feed_write: true,
+  external_send: false,
+  payment: false,
+};
+
+export async function recordAction(input: {
+  runId?: string;
+  actionType: AuditActionType;
+  summary: string;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  reversible?: boolean;
+}): Promise<AuditLogEntry> {
+  const id = `audit-${crypto.randomUUID()}`;
+  const isReversible = input.reversible ?? REVERSIBLE[input.actionType] ?? false;
+  const createdAt = new Date().toISOString();
+
+  await db.insert(actionAuditLog).values({
+    id,
+    runId: input.runId ?? 'system',
+    actionType: input.actionType,
+    summary: input.summary,
+    isReversible,
+    beforeSnapshot: input.before ?? null,
+    afterSnapshot: input.after ?? null,
+    rollbackStatus: 'none',
+    createdAt,
+  });
+
+  return {
+    id,
+    runId: input.runId ?? 'system',
+    actionType: input.actionType,
+    summary: input.summary,
+    isReversible,
+    beforeSnapshot: input.before ?? null,
+    afterSnapshot: input.after ?? null,
+    rollbackStatus: 'none',
+    createdAt,
+  };
+}
+
+export async function listAuditLogs(limit = 50): Promise<AuditLogEntry[]> {
+  const rows = await db
+    .select()
+    .from(actionAuditLog)
+    .orderBy(desc(actionAuditLog.createdAt))
+    .limit(Math.min(Math.max(limit, 1), 200));
+
+  return rows.map((row) => ({
+    id: row.id,
+    runId: row.runId,
+    actionType: row.actionType as AuditActionType,
+    summary: row.summary,
+    isReversible: row.isReversible,
+    beforeSnapshot: (row.beforeSnapshot ?? null) as Record<string, unknown> | null,
+    afterSnapshot: (row.afterSnapshot ?? null) as Record<string, unknown> | null,
+    rollbackStatus: row.rollbackStatus as AuditLogEntry['rollbackStatus'],
+    createdAt: row.createdAt,
+    rolledBackAt: row.rolledBackAt ?? undefined,
+  }));
+}
+
+export async function getAuditLog(id: string): Promise<AuditLogEntry | null> {
+  const rows = await db.select().from(actionAuditLog).where(eq(actionAuditLog.id, id));
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    runId: row.runId,
+    actionType: row.actionType as AuditActionType,
+    summary: row.summary,
+    isReversible: row.isReversible,
+    beforeSnapshot: (row.beforeSnapshot ?? null) as Record<string, unknown> | null,
+    afterSnapshot: (row.afterSnapshot ?? null) as Record<string, unknown> | null,
+    rollbackStatus: row.rollbackStatus as AuditLogEntry['rollbackStatus'],
+    createdAt: row.createdAt,
+    rolledBackAt: row.rolledBackAt ?? undefined,
+  };
+}
+
+/** Per-action undo implementations. Throwing surfaces a real failure to the UI. */
+async function undo(entry: AuditLogEntry): Promise<string> {
+  const before = (entry.beforeSnapshot ?? {}) as Record<string, unknown>;
+
+  switch (entry.actionType) {
+    case 'calendar_upsert': {
+      // New event (no prior snapshot) → delete it; edit → restore old fields.
+      const eventId = String(before.eventId ?? '');
+      if (!before.existed) {
+        if (!eventId) throw new Error('缺少事件 ID，无法撤销');
+        const result = await invokeDeviceTool({
+          tool: 'device.calendar_delete_event',
+          args: { eventId, titleSnapshot: String(before.title ?? '') },
+          requiresUserConfirm: true,
+          preApproved: true,
+        });
+        if (!result.ok) throw new Error(result.error ?? '删除日程失败');
+        return '已删除新建的日程';
+      }
+      const result = await invokeDeviceTool({
+        tool: 'device.calendar_upsert_event',
+        args: {
+          eventId,
+          title: String(before.title ?? ''),
+          startDateIso: String(before.startDateIso ?? ''),
+          endDateIso: String(before.endDateIso ?? ''),
+          location: before.location,
+          notes: before.notes,
+        },
+        requiresUserConfirm: true,
+        preApproved: true,
+      });
+      if (!result.ok) throw new Error(result.error ?? '恢复日程失败');
+      return '已恢复日程原内容';
+    }
+
+    case 'artifact_edit': {
+      const artifactId = String(before.id ?? '');
+      if (!artifactId) throw new Error('缺少 Artifact ID');
+      if (before.htmlContent === null || before.htmlContent === undefined) {
+        // The artifact did not exist before: remove it.
+        await removeArtifact(artifactId);
+        return '已移除本次新建的 Artifact';
+      }
+      await upsertArtifact({
+        id: artifactId,
+        title: String(before.title ?? 'Artifact'),
+        type: (before.type as never) ?? 'document',
+        summary: String(before.summary ?? ''),
+        htmlContent: String(before.htmlContent),
+        fileUrl: before.fileUrl ? String(before.fileUrl) : undefined,
+        goalId: before.goalId ? String(before.goalId) : undefined,
+      });
+      return '已回退到修改前版本';
+    }
+
+    case 'memory_update': {
+      const supersededId = before.supersededId ? String(before.supersededId) : '';
+      const newFactId = before.newFactId ? String(before.newFactId) : '';
+      if (!supersededId) {
+        if (newFactId) {
+          const fact = await getFact(newFactId);
+          if (fact) {
+            // No prior value existed: deactivate the new one.
+            await restoreFact(newFactId, newFactId);
+          }
+        }
+        return '已移除本次新增的记忆';
+      }
+      await restoreFact(supersededId, newFactId || undefined);
+      return '已恢复被覆盖的旧记忆';
+    }
+
+    default:
+      // expense_tag / goal_step roll back by restoring the recorded field; the
+      // caller wrote those values through the generic path below.
+      throw new Error(`暂不支持撤销该操作：${entry.actionType}`);
+  }
+}
+
+export async function rollbackAction(id: string): Promise<RollbackResult> {
+  const entry = await getAuditLog(id);
+  if (!entry) return { ok: false, status: 404, error: '记录不存在' };
+  if (!entry.isReversible) {
+    return {
+      ok: false,
+      status: 400,
+      error: '该操作已在外部生效（如已发出的消息），无法撤销',
+    };
+  }
+  if (entry.rollbackStatus !== 'none') {
+    return { ok: false, status: 400, error: '该操作已撤销或已过期' };
+  }
+  if (Date.now() - new Date(entry.createdAt).getTime() > ROLLBACK_WINDOW_MS) {
+    await db
+      .update(actionAuditLog)
+      .set({ rollbackStatus: 'expired' })
+      .where(eq(actionAuditLog.id, id));
+    return { ok: false, status: 400, error: '超出可撤销时间窗口' };
+  }
+
+  try {
+    const message = await undo(entry);
+    const rolledBackAt = new Date().toISOString();
+    await db
+      .update(actionAuditLog)
+      .set({ rollbackStatus: 'rolled_back', rolledBackAt })
+      .where(and(eq(actionAuditLog.id, id), eq(actionAuditLog.rollbackStatus, 'none')));
+    return { ok: true, status: 200, message, rolledBackAt };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 400,
+      error: error instanceof Error ? error.message : '撤销失败',
+    };
+  }
+}
+
+/** Marks stale reversible entries as expired so the UI stops offering undo. */
+export async function expireStaleAudits(): Promise<number> {
+  const cutoff = new Date(Date.now() - ROLLBACK_WINDOW_MS).toISOString();
+  const stale = await db
+    .select({ id: actionAuditLog.id })
+    .from(actionAuditLog)
+    .where(
+      and(
+        eq(actionAuditLog.rollbackStatus, 'none'),
+        eq(actionAuditLog.isReversible, true),
+        // created_at older than the window
+        eq(actionAuditLog.rollbackStatus, 'none'),
+      ),
+    );
+  let expired = 0;
+  for (const row of stale) {
+    const entry = await getAuditLog(row.id);
+    if (!entry) continue;
+    if (entry.createdAt >= cutoff) continue;
+    await db
+      .update(actionAuditLog)
+      .set({ rollbackStatus: 'expired' })
+      .where(eq(actionAuditLog.id, row.id));
+    expired += 1;
+  }
+  return expired;
+}

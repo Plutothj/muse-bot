@@ -1,0 +1,100 @@
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
+
+import { invokeDeviceTool } from '../../ws/deviceHub.js';
+import { getApproval } from '../../storage/spaces.js';
+
+/**
+ * Cloud → phone tool bridge.
+ *
+ * Every tool here maps onto a capability the Android app implements. The hub
+ * routes the call to the primary device and awaits its answer, so the agent can
+ * use phone capabilities as ordinary tool calls.
+ */
+
+const DEVICE_TOOLS = [
+  'device.get_precise_location',
+  'device.read_health_summary',
+  'device.schedule_local_reminder',
+  'device.open_deep_link',
+  'device.speak_briefing',
+  'device.update_live_activity',
+  'device.save_parking_pin',
+  'device.create_shopping_checklist',
+  'device.calendar_list_events',
+  'device.calendar_upsert_event',
+  'device.calendar_delete_event',
+  'device.set_alarm_or_timer',
+  'device.search_contact',
+  'device.reply_notification',
+  'device.get_usage_summary',
+  'device.android_phone_use',
+  'device.android_permission_status',
+] as const;
+
+/** These must have an approved approval row before the phone will run them. */
+const APPROVAL_GATED = new Set(['device.reply_notification', 'device.calendar_delete_event']);
+
+const deviceToolSchema = z.object({
+  tool: z.enum(DEVICE_TOOLS).describe('Which device capability to invoke'),
+  args: z
+    .record(z.string(), z.unknown())
+    .default({})
+    .describe('Tool-specific arguments, e.g. { "title": "喝水" } for a reminder'),
+  approvalId: z
+    .string()
+    .optional()
+    .describe('Required for sensitive tools: the approval id the user just granted'),
+});
+
+export const callAndroidDevice = createTool({
+  id: 'call_android_device',
+  description:
+    'Invoke a capability on the user’s Android phone: calendar, alarms, contacts, notification reply, usage stats, or accessibility automation. Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first.',
+  inputSchema: deviceToolSchema,
+  outputSchema: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    data: z.unknown().optional(),
+  }),
+  execute: async (input) => {
+    if (APPROVAL_GATED.has(input.tool)) {
+      if (!input.approvalId) {
+        return {
+          ok: false,
+          message: `${input.tool} 需要先通过 request_user_approval 获得用户批准，再携带 approvalId 调用`,
+        };
+      }
+      const approval = await getApproval(input.approvalId);
+      if (!approval || approval.status !== 'approved') {
+        return { ok: false, message: '审批未通过或已过期，已拒绝下发该指令' };
+      }
+    }
+
+    try {
+      const gated = APPROVAL_GATED.has(input.tool);
+      const result = await invokeDeviceTool({
+        tool: input.tool,
+        args: input.args,
+        // The bit the native layer requires before it will act.
+        requiresUserConfirm: gated,
+        // Approval was already verified above, so the phone must not ask again.
+        preApproved: gated,
+      });
+      return {
+        ok: result.ok,
+        message: String((result.result as { message?: string } | undefined)?.message ?? (result.ok ? 'ok' : result.error ?? 'failed')),
+        data: result.result,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : '设备调用失败',
+      };
+    }
+  },
+});
+
+export const deviceTools = {
+  call_android_device: callAndroidDevice,
+};

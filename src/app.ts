@@ -9,6 +9,20 @@ import { getAgentStatus, updateAgentStatus } from './services/agentStatus.js'
 import { ingestContextEvents } from './services/contextIngest.js'
 import { getLiveSnapshot } from './services/liveContext.js'
 import { chatStreamHandler } from './services/chatStream.js'
+import { ensureMainThread } from './storage/spaces.js'
+import { initSchema } from './storage/schema.js'
+import spaces from './routes/spaces.js'
+import workflows from './routes/workflows.js'
+import memory from './routes/memory.js'
+import skills from './routes/skills.js'
+import runtime from './routes/runtime.js'
+import { createDeviceUpgrade } from './ws/routes.js'
+import { listConnectedDevices, primaryDeviceId } from './ws/deviceHub.js'
+import { startScheduler } from './services/cronScheduler.js'
+
+// Schema + seed before any route can be hit.
+await initSchema()
+await ensureMainThread()
 
 const app = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>()
 
@@ -244,10 +258,23 @@ app.post('/v1/context/events', async (c) => {
   const body = await c.req.json<{ events?: unknown[] }>()
   const events = Array.isArray(body.events) ? body.events : []
   const result = await ingestContextEvents(events as never)
+
+  // Context-event triggers for user automations run after ingest so the
+  // snapshot used by the workflow is already updated.
+  const { triggerEventWorkflows } = await import('./services/cronScheduler.js')
+  for (const event of events as Array<{ type?: string; payload?: Record<string, unknown> }>) {
+    if (event?.type) void triggerEventWorkflows(event.type, event.payload ?? {})
+  }
+
   return c.json({ ok: true, ...result })
 })
 
 app.get('/v1/context/snapshot', (c) => c.json(getLiveSnapshot() ?? {}))
+
+// Connected device diagnostics (WS hub, not Expo tokens).
+app.get('/v1/devices/connected', (c) =>
+  c.json({ devices: listConnectedDevices(), primaryDeviceId: primaryDeviceId() }),
+)
 
 app.post('/v1/chat/stream', chatStreamHandler)
 
@@ -261,4 +288,30 @@ app.post('/v1/agent/status', async (c) => {
   return c.json(updateAgentStatus(body))
 })
 
+// Spaces, approvals, messages, workflows, memory and plans.
+app.route('/v1', spaces)
+app.route('/v1', workflows)
+app.route('/v1/memory', memory)
+app.route('/v1/skills', skills)
+// Run control, usage budget and the audit/undo console share one router.
+app.route('/v1', runtime)
+
+// Opt-in diagnostics for end-to-end tests (never exposed in production).
+if (process.env.MUSE_TEST_ENDPOINTS === '1') {
+  const { default: testing } = await import('./routes/testing.js')
+  app.route('/v1/test', testing)
+}
+
+// WebSocket upgrade for the device channel.
+const { injectWebSocket } = createDeviceUpgrade(app)
+
+// Background jobs (morning brief, evening recap, memory tidy, user workflows).
+// A scheduling failure must never take the HTTP server down.
+try {
+  await startScheduler()
+} catch (error) {
+  console.warn('[cron] scheduler failed to start', error)
+}
+
+export { injectWebSocket }
 export default app

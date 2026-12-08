@@ -1,0 +1,210 @@
+import { Cron } from 'croner';
+
+import { listWorkflows } from '../storage/workflows.js';
+import { upsertFeed } from '../storage/spaces.js';
+import { getLiveSnapshot } from './liveContext.js';
+import { getRainOutlook } from './weather.js';
+import { runWorkflow } from './workflowRunner.js';
+import { pushToClients } from './serverPush.js';
+import { isBackgroundBudgetPaused } from './tokenBudget.js';
+import { rebuildMemoryMirrors } from './memoryRetriever.js';
+import { crystallizeSkills } from './skillCrystallizer.js';
+
+/**
+ * Background scheduler.
+ *
+ * Three fixed jobs (morning brief, evening recap, nightly memory tidy) plus one
+ * hot-reloadable job per enabled user workflow. Cron expressions are local time;
+ * CATCH_UP keeps a missed run from silently vanishing on a restart.
+ */
+
+type NamedJob = { name: string; job: Cron };
+
+const jobs: NamedJob[] = [];
+const workflowJobs = new Map<string, Cron>();
+let memoryCache = '';
+
+function track(name: string, job: Cron): void {
+  jobs.push({ name, job });
+}
+
+function isSchedulerEnabled(): boolean {
+  return process.env.MUSE_CRON_ENABLED !== 'false';
+}
+
+async function morningBrief(): Promise<void> {
+  if (await isBackgroundBudgetPaused()) {
+    console.log('[cron] morning brief skipped: daily budget reached');
+    return;
+  }
+  const snapshot = getLiveSnapshot();
+  const city = snapshot?.location?.city ?? '本地';
+  const bullets: string[] = [
+    `今天在${city}，${snapshot?.calendarHint?.nextEventTitle ? `首个日程：${snapshot.calendarHint.nextEventTitle}` : '暂无日程提醒'}`,
+  ];
+
+  try {
+    const rain = await getRainOutlook({ city, hours: 12, threshold: 55 });
+    if (rain) bullets.push(rain.summary);
+  } catch (error) {
+    console.warn('[cron] morning weather failed', error);
+  }
+  if (snapshot?.motion?.todaySteps !== undefined) {
+    bullets.push(`昨日步数 ${snapshot.motion.todaySteps}，久坐 ${snapshot.motion.sedentaryMinutes ?? 0} 分钟`);
+  }
+
+  const id = `feed-morning-${new Date().toISOString().slice(0, 10)}`;
+  await upsertFeed({
+    id,
+    title: '早安简报',
+    editionLabel: `早安简报 · ${new Date().toLocaleDateString('zh-CN')}`,
+    summaryBullets: bullets,
+  });
+  pushToClients({
+    type: 'thread_message',
+    threadId: 'main',
+    messageId: id,
+    parts: [{ type: 'data-feed-updated', data: { feedId: id, kind: 'morning' } }],
+    createdAt: new Date().toISOString(),
+  });
+  console.log('[cron] morning brief written');
+}
+
+async function eveningRecap(): Promise<void> {
+  if (await isBackgroundBudgetPaused()) {
+    console.log('[cron] evening recap skipped: daily budget reached');
+    return;
+  }
+  const snapshot = getLiveSnapshot();
+  const bullets = [
+    `今日步数 ${snapshot?.motion?.todaySteps ?? 0}`,
+    `连续久坐 ${snapshot?.motion?.sedentaryMinutes ?? 0} 分钟`,
+  ];
+  if (snapshot?.health?.lastNightSleepHours) {
+    bullets.push(`昨晚睡眠 ${snapshot.health.lastNightSleepHours} 小时`);
+  }
+  const id = `feed-evening-${new Date().toISOString().slice(0, 10)}`;
+  await upsertFeed({
+    id,
+    title: '晚安复盘',
+    editionLabel: `晚安复盘 · ${new Date().toLocaleDateString('zh-CN')}`,
+    summaryBullets: bullets,
+  });
+  console.log('[cron] evening recap written');
+}
+
+async function nightlyMemoryTidy(): Promise<void> {
+  if (await isBackgroundBudgetPaused()) {
+    console.log('[cron] nightly memory tidy skipped: daily budget reached');
+    return;
+  }
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const agent = mastra.getAgent('museAgent');
+    const snapshot = getLiveSnapshot();
+    const result = await agent.generate(
+      [
+        '请把今天值得长期记住的用户偏好与事实浓缩成 5 条以内要点，供未来的长期记忆使用。',
+        '不要重复明显的临时状态（如当前电量），只保留稳定偏好、重要承诺和反复出现的生活规律。',
+        `当前上下文：${JSON.stringify({
+          place: snapshot?.location?.placeName,
+          activity: snapshot?.motion?.currentActivity,
+          sleep: snapshot?.health?.lastNightSleepHours,
+        })}`,
+      ].join('\n'),
+      { memory: { thread: 'memory-tidy', resource: 'owner' } } as never,
+    );
+    memoryCache = String(result.text ?? '').trim();
+
+    // Refresh the user-editable mirrors and mine repeated behaviours into
+    // candidate skills, both of which run after the summary is produced.
+    await rebuildMemoryMirrors();
+    const crystal = await crystallizeSkills();
+    console.log(`[cron] nightly memory tidy done (new skill candidates: ${crystal.created})`);
+  } catch (error) {
+    console.warn('[cron] nightly memory tidy failed', error);
+  }
+}
+
+export function latestMemorySummary(): string {
+  return memoryCache;
+}
+
+/** Re-registers one cron job per enabled workflow. Safe to call repeatedly. */
+export async function syncWorkflowSchedules(): Promise<void> {
+  if (!isSchedulerEnabled()) return;
+
+  const workflows = await listWorkflows();
+  const enabledCronIds = new Set<string>();
+
+  for (const workflow of workflows) {
+    if (!workflow.enabled || workflow.trigger.type !== 'cron') continue;
+    const expr = workflow.trigger.cronExpr;
+    if (!expr) continue;
+    enabledCronIds.add(workflow.id);
+
+    const existing = workflowJobs.get(workflow.id);
+    // Reload if the expression changed; Croner exposes the source pattern.
+    if (existing && existing.getPattern() === expr) continue;
+    existing?.stop();
+
+    try {
+      const job = new Cron(expr, { name: `workflow:${workflow.id}`, protect: true }, () => {
+        void runWorkflow({ workflowId: workflow.id, reason: 'cron' }).catch((error) =>
+          console.warn(`[cron] workflow ${workflow.id} failed`, error),
+        );
+      });
+      workflowJobs.set(workflow.id, job);
+      console.log(`[cron] workflow ${workflow.name} scheduled: ${expr}`);
+    } catch (error) {
+      console.warn(`[cron] invalid cron expression for ${workflow.id}: ${expr}`, error);
+    }
+  }
+
+  for (const [id, job] of workflowJobs) {
+    if (enabledCronIds.has(id)) continue;
+    job.stop();
+    workflowJobs.delete(id);
+  }
+}
+
+/** Runs workflows whose trigger is a context event. */
+export async function triggerEventWorkflows(eventType: string, payload: Record<string, unknown>): Promise<void> {
+  const workflows = await listWorkflows();
+  for (const workflow of workflows) {
+    if (!workflow.enabled || workflow.trigger.type !== 'context_event') continue;
+    if (workflow.trigger.eventType !== eventType) continue;
+    void runWorkflow({ workflowId: workflow.id, reason: 'event' }).catch((error) =>
+      console.warn(`[cron] event workflow ${workflow.id} failed`, error),
+    );
+    console.log(`[cron] workflow ${workflow.name} triggered by ${eventType}`, payload);
+  }
+}
+
+export async function startScheduler(): Promise<void> {
+  if (!isSchedulerEnabled()) {
+    console.log('[cron] scheduler disabled via MUSE_CRON_ENABLED=false');
+    return;
+  }
+  if (jobs.length > 0) return;
+
+  const timezone = process.env.MUSE_TIMEZONE;
+
+  track('morning-brief', new Cron('0 8 * * *', { timezone, protect: true }, () => void morningBrief()));
+  track('evening-recap', new Cron('30 21 * * *', { timezone, protect: true }, () => void eveningRecap()));
+  track('memory-tidy', new Cron('0 3 * * *', { timezone, protect: true }, () => void nightlyMemoryTidy()));
+
+  await syncWorkflowSchedules();
+  console.log('[cron] scheduler started (08:00 brief, 21:30 recap, 03:00 memory tidy)');
+}
+
+export function stopScheduler(): void {
+  for (const { job } of jobs) job.stop();
+  jobs.length = 0;
+  for (const job of workflowJobs.values()) job.stop();
+  workflowJobs.clear();
+}
+
+export function scheduledJobNames(): string[] {
+  return jobs.map((entry) => entry.name);
+}

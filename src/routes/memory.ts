@@ -1,0 +1,136 @@
+import { Hono } from 'hono';
+import type { HonoBindings, HonoVariables } from '@mastra/hono';
+
+import {
+  MEMORY_FILE_NAMES,
+  deleteFact,
+  listFacts,
+  listMemoryFiles,
+  readMemoryFile,
+  resetMemory,
+  updateFact,
+  writeMemoryFile,
+} from '../storage/memory.js';
+import type { MemoryFactCategory } from '../types/memory.js';
+import { applyUserEdit, forgetFactById } from '../services/memoryExtractor.js';
+import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
+
+const memory = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
+
+const CATEGORIES: MemoryFactCategory[] = [
+  'identity',
+  'preference',
+  'relationship',
+  'habit',
+  'project',
+];
+
+/** Facts grouped by category, for the visual card mode. */
+memory.get('/facts', async (c) => {
+  const category = c.req.query('category') as MemoryFactCategory | undefined;
+  if (category && !CATEGORIES.includes(category)) {
+    return c.json({ error: `category must be one of ${CATEGORIES.join(', ')}` }, 400);
+  }
+  return c.json({ items: await listFacts({ category }), categories: CATEGORIES });
+});
+
+memory.post('/facts', async (c) => {
+  type FactBody = {
+    factKey?: string;
+    content?: string;
+    category?: MemoryFactCategory;
+    visibility?: 'private' | 'shareable';
+  };
+  const body = await c.req.json<FactBody>().catch(() => ({}) as FactBody);
+  if (!body.factKey || !body.content) {
+    return c.json({ error: 'factKey and content are required' }, 400);
+  }
+  // Console edits are user-confirmed (confidence 1.0) but still secret-filtered.
+  try {
+    await applyUserEdit({
+      factKey: body.factKey,
+      content: body.content,
+      category: body.category,
+      visibility: body.visibility,
+    });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '保存失败' }, 400);
+  }
+  return c.json({ ok: true, items: await listFacts() }, 201);
+});
+
+memory.patch('/facts/:id', async (c) => {
+  type FactPatch = {
+    content?: string;
+    category?: MemoryFactCategory;
+    visibility?: 'private' | 'shareable';
+  };
+  const body = await c.req.json<FactPatch>().catch(() => ({}) as FactPatch);
+  const updated = await updateFact(c.req.param('id'), {
+    ...body,
+    // A manual edit is the strongest signal we have.
+    confidence: 1,
+  } as never);
+  if (!updated) return c.json({ error: 'fact not found' }, 404);
+  void rebuildMemoryMirrors().catch(() => undefined);
+  return c.json(updated);
+});
+
+memory.delete('/facts/:id', async (c) => {
+  const removed = await forgetFactById(c.req.param('id'));
+  if (!removed) return c.json({ error: 'fact not found' }, 404);
+  void rebuildMemoryMirrors().catch(() => undefined);
+  return c.body(null, 204);
+});
+
+/** Raw Markdown mirrors (the "geek" tab). */
+memory.get('/files', async (c) => {
+  const files = await listMemoryFiles();
+  if (files.length === 0) {
+    const rebuilt = await rebuildMemoryMirrors();
+    return c.json({
+      files: Object.entries(rebuilt.files).map(([name, content]) => ({ name, content })),
+      names: MEMORY_FILE_NAMES,
+    });
+  }
+  return c.json({ files, names: MEMORY_FILE_NAMES });
+});
+
+memory.get('/files/:name', async (c) => {
+  const name = c.req.param('name');
+  if (!MEMORY_FILE_NAMES.includes(name as never)) {
+    return c.json({ error: 'unknown memory file' }, 400);
+  }
+  const content = (await readMemoryFile(name)) ?? '';
+  return c.json({ name, content });
+});
+
+memory.put('/files/:name', async (c) => {
+  const name = c.req.param('name');
+  if (!MEMORY_FILE_NAMES.includes(name as never)) {
+    return c.json({ error: 'unknown memory file' }, 400);
+  }
+  const body = await c.req.json<{ content?: string }>().catch(() => ({}) as { content?: string });
+  if (typeof body.content !== 'string') return c.json({ error: 'content is required' }, 400);
+  await writeMemoryFile(name, body.content);
+  return c.json({ name, content: body.content });
+});
+
+/** What the model would currently see, useful for debugging recall quality. */
+memory.get('/preview', async (c) => {
+  const recalled = await retrieveMemory({ query: c.req.query('q') ?? '' });
+  return c.json({
+    text: recalled.text,
+    core: recalled.coreFacts.length,
+    recalled: recalled.recalledFacts.length,
+    episodes: recalled.recentEpisodes.length,
+  });
+});
+
+memory.post('/reset', async (c) => {
+  await resetMemory();
+  await rebuildMemoryMirrors();
+  return c.json({ ok: true });
+});
+
+export default memory;
