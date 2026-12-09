@@ -12,6 +12,20 @@ import { fastModel } from '../config.js';
  * up even when the user stated their name and height.
  *
  * No memory, no tools: this agent only reads a turn and returns JSON.
+ *
+ * ## Scope note (what this is and is not for)
+ *
+ * The *user profile* is now owned by Mastra `WorkingMemory` on `museAgent`
+ * (see `muse-agent.ts`), which Mastra keeps up to date on its own. This agent
+ * therefore no longer extracts profile fields — it handles the two things
+ * WorkingMemory has no concept of:
+ *
+ *   1. episodes (`memory_episodes`), and
+ *   2. free-form facts that the user manages from the memory console, which
+ *      need per-fact confidence, supersession and the Markdown mirrors.
+ *
+ * The extraction prompt itself lives in `services/memoryExtractor.ts` because it
+ * is passed per call, not configured here.
  */
 export const memoryExtractorAgent = new Agent({
   id: 'memory-extractor-agent',

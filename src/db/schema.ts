@@ -272,6 +272,60 @@ export const dailyTokenUsage = sqliteTable('daily_token_usage', {
   updatedAt: text('updated_at').notNull(),
 });
 
+// ==================== E. Proactive delivery state ====================
+
+/**
+ * Per-signal cooldown bookkeeping.
+ *
+ * This used to be a plain `Record<string, number>` in module scope, which meant
+ * every `tsx watch` reload or redeploy wiped it and the user got the same
+ * "出门提醒" again immediately. Persisting it is what makes the cooldown real.
+ */
+export const proactiveCooldowns = sqliteTable('proactive_cooldowns', {
+  /** Event type, e.g. `geofence.exit`. */
+  eventType: text('event_type').primaryKey(),
+  /** Epoch ms of the last delivery, kept as integer for cheap comparisons. */
+  lastDeliveredAt: integer('last_delivered_at').notNull(),
+});
+
+/**
+ * Daily interruption budget.
+ *
+ * The spec caps how many times Muse may speak per day; without a stored counter
+ * a restart would silently reset the allowance and the "每日打扰预算" promise
+ * would not hold.
+ */
+export const proactiveDailyBudget = sqliteTable('proactive_daily_budget', {
+  dateKey: text('date_key').primaryKey(),
+  /** Notifications that actually interrupted the user (tier >= 2). */
+  interruptions: integer('interruptions').notNull().default(0),
+  updatedAt: text('updated_at').notNull(),
+});
+
+/**
+ * Signals held back while the user was in a meeting, driving, on a call or in
+ * quiet hours.
+ *
+ * These are not discarded: the whole point of a "管家" is to mention the thing
+ * later instead of nagging now. The scheduler drains this queue when the block
+ * clears.
+ */
+export const proactiveDeferred = sqliteTable(
+  'proactive_deferred',
+  {
+    id: text('id').primaryKey(),
+    eventType: text('event_type').notNull(),
+    title: text('title').notNull(),
+    body: text('body').notNull(),
+    /** Why it was deferred: meeting / driving / on_call / quiet_hours. */
+    reason: text('reason').notNull(),
+    /** ISO time after which it may be delivered. */
+    deliverAfter: text('deliver_after').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('idx_proactive_deferred_due').on(t.deliverAfter)],
+);
+
 export const schema = {
   userDevices,
   deviceTokens,
@@ -296,4 +350,7 @@ export const schema = {
   userSkills,
   actionAuditLog,
   dailyTokenUsage,
+  proactiveCooldowns,
+  proactiveDailyBudget,
+  proactiveDeferred,
 };

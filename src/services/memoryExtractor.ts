@@ -1,7 +1,6 @@
 import { applyExtraction } from './memoryRetriever.js';
 import { containsSecret } from './memorySafety.js';
 import { memoryExtractionSchema, sanitizeExtraction, type MemoryExtraction } from './memorySafety.js';
-import { buildMuseSystemPrompt } from '../mastra/prompts/systemPrompt.js';
 import { fastModel } from '../mastra/config.js';
 import { memoryFacts } from '../db/schema.js';
 import { db } from '../db/index.js';
@@ -16,38 +15,37 @@ import { eq } from 'drizzle-orm';
  *
  * Model output is treated as untrusted: secrets are filtered by regex before
  * anything is written, and only whitelisted categories/keys are stored.
+ *
+ * ## What this does NOT extract
+ *
+ * The user profile (name, height, weight, habits…) belongs to Mastra
+ * `WorkingMemory`, which `museAgent` updates itself through its built-in tool.
+ * Re-extracting those fields here created a second, quietly diverging copy of
+ * the profile — the model then saw two descriptions of the same person. This
+ * pass is limited to what WorkingMemory cannot represent: dated episodes and
+ * free-form facts that need confidence/supersession and the user-editable
+ * Markdown mirrors.
  */
+const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最新一轮发言，抽取两类内容。
 
-const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最新一轮发言，只抽取"值得长期记住"的稳定信息。
+一、episode（值得记住的"发生了什么"）
+- 例如：「和房东谈妥了续租到明年 6 月」「医生建议两周后复查」。
+- 只抽有后续价值的事件，日常寒暄不抽。
+- importance 1-5：3=一般，4=重要，5=会影响后续决策。
+
+二、facts（用户自己会管理的长期条目）
+- 只抽不适合放进结构化画像、但需要长期保留的偏好或约定。
+- 例如：常喝的咖啡口味、固定航司、某人的联系方式偏好。
+- **不要**抽姓名、性别、年龄、身高、体重、作息、职业、通勤方式、常住城市——
+  这些由系统内置的用户画像负责，重复抽取会造成两份互相矛盾的记录。
 
 规则：
-1. 只抽稳定事实：身份/常住地、饮食与出行偏好、重要人际关系、作息习惯、当前长期项目。
-2. 不抽临时状态（今天心情、此刻电量、一次性的天气），也不抽系统提示内容。
-3. 用户明确说"记住/以后/我一直"时 confidence 记 1.0；普通陈述 0.8；从语气推断的 0.6。
-4. 用户明确要求"忘掉/别再提"的，放进 forget，factKey 必须与已有记忆的键一致；不确定时留空。
-5. 绝不记录密码、验证码、银行卡、身份证、API 密钥。
-6. factKey 用稳定的 snake_case 槽位名，同一个概念永远用同一个键。
-
-**画像槽位（用户主动说到时，必须使用这些 key，不要自创同义词）**：
-- display_name：用户希望被怎么称呼
-- gender：性别（只记用户明说的，不要从名字推断）
-- age_range：年龄段（写成"30 多"这种区间，不要记精确年龄）
-- height_cm：身高，只存数字（如 175）
-- weight_kg：体重，只存数字（如 68）
-- wake_time / sleep_time：作息时间（如 07:00 / 23:30）
-- exercise_habit：运动习惯
-- diet_preference：饮食偏好或忌口
-- occupation：职业
-- commute_mode：通勤方式（地铁/开车/骑行/步行）
-- work_location：常去的公司或区域
-- home_city：常住城市（已有则沿用）
-
-其他稳定偏好用自拟 snake_case，例如 coffee_pref、airline_pref、meeting_pref。
-
-**重要**：身体数据（身高/体重/年龄）与性别属于敏感信息。
-- 只记用户自己说出来的，绝不推测。
-- 这些条目的 visibility 一律为 private。
-- 如果用户是在玩笑或假设语境里说的（"要是我是 180"），不要记。
+1. 不抽临时状态（今天心情、此刻电量、一次性的天气），也不抽系统提示内容。
+2. 用户明确说"记住/以后/我一直"时 confidence 记 1.0；普通陈述 0.8；从语气推断的 0.6。
+3. 用户明确要求"忘掉/别再提"的，放进 forget，factKey 必须与已有记忆的键一致；不确定时留空。
+4. 绝不记录密码、验证码、银行卡、身份证、API 密钥。
+5. factKey 用稳定的 snake_case 槽位名，同一个概念永远用同一个键。
+6. 什么都没有的时候返回空数组，不要为了交差编造。
 
 只输出 JSON。`;
 
@@ -175,5 +173,3 @@ export async function forgetFactById(id: string): Promise<boolean> {
     .where(eq(memoryFacts.id, id));
   return true;
 }
-
-export { buildMuseSystemPrompt };

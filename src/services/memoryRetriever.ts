@@ -37,9 +37,32 @@ async function readMemoryMirrors(): Promise<Array<{ name: string; content: strin
 /**
  * Memory assembly for the system prompt.
  *
- * Budget matters: the whole `<user_memory>` block is capped well below 1k
- * tokens so it cannot crowd out the conversation or break prompt caching.
- * Core profile is always included; everything else is recalled by keyword.
+ * ## Split of responsibilities (do not blur this)
+ *
+ * - **User profile → Mastra `WorkingMemory`.** `museAgent` is configured with
+ *   `workingMemory: { enabled, scope: 'resource', template }`; Mastra keeps the
+ *   block and updates it through its own tool. That is the authoritative source
+ *   for "who is this user", and this module reads it with `getWorkingMemory()`
+ *   instead of re-deriving a profile from a fact table.
+ * - **Episodes + free-form recall → `memory_facts` / `memory_episodes`.** These
+ *   carry per-fact confidence, supersession and user-editable Markdown mirrors,
+ *   which WorkingMemory does not model. User console edits and chat imports land
+ *   here.
+ *
+ * Do NOT add a second copy of the profile into the static prompt: two blocks
+ * describing the same person drift apart, and the model then has to guess which
+ * one is right.
+ *
+ * ## Cache split
+ *
+ * The block is split into a static half (safe in the cached prompt prefix) and a
+ * dynamic half (query-dependent, injected next to the user turn).
+ *
+ * ## Upgrade path
+ *
+ * `SemanticRecall` (@mastra/memory) + `LibSQLVector` would replace the 2-gram
+ * keyword scorer below with embedding search. `scoreFact` is deliberately
+ * isolated so that swap stays local.
  */
 
 const CORE_LINE_BUDGET = 16;
@@ -96,11 +119,39 @@ export type RetrievedMemory = {
 
 const EMPTY_STATIC = '暂无长期记忆摘要';
 
+/**
+ * Reads the user profile from Mastra's WorkingMemory.
+ *
+ * Deliberately lazy-imported: `mastra/agents/muse-agent` imports this module for
+ * prompt assembly, so a static import here would create a cycle.
+ *
+ * Returns null when WorkingMemory is empty or the agent is not reachable; the
+ * caller then falls back to whatever facts exist instead of showing an empty
+ * profile to the model.
+ */
+async function readWorkingMemoryProfile(): Promise<string | null> {
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const agent = mastra.getAgent('museAgent');
+    const agentMemory = await agent.getMemory();
+    if (!agentMemory) return null;
+    const block = await agentMemory.getWorkingMemory({
+      threadId: 'main',
+      resourceId: 'owner',
+    });
+    const trimmed = block?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : null;
+  } catch (error) {
+    console.warn('[memory] working memory read failed', error);
+    return null;
+  }
+}
+
 export async function retrieveMemory(input: {
   query?: string;
   city?: string;
 }): Promise<RetrievedMemory> {
-  const [core, allFacts, episodes, mirrors] = await Promise.all([
+  const [core, allFacts, episodes, mirrors, workingProfile] = await Promise.all([
     listCoreFacts(CORE_LINE_BUDGET),
     listFacts(),
     listRecentEpisodes({ days: 7, limit: 20 }),
@@ -108,6 +159,7 @@ export async function retrieveMemory(input: {
     // extractor inferred. They used to be written to disk and then never read,
     // so an edit in /settings/memory changed nothing the model could see.
     readMemoryMirrors(),
+    readWorkingMemoryProfile(),
   ]);
 
   // Blank facts are cleared slots, not knowledge (see memoryFiles.renderFacts).
@@ -144,10 +196,17 @@ export async function retrieveMemory(input: {
 
   // --- Static half: changes only when memory changes, not when the user asks. ---
   const staticLines: string[] = [];
-  // `usableCore`, not `core`: blank rows are cleared slots, and rendering them
-  // here reintroduced the empty "confirmed" facts that the filter above exists
-  // to remove.
-  if (usableCore.length > 0) {
+
+  // The profile comes from Mastra WorkingMemory when it has been filled; the
+  // fact table is only the fallback for a fresh install or a console-edited
+  // install that has not gone through a chat turn yet. Never render both — two
+  // competing descriptions of the same person make the model pick arbitrarily.
+  if (workingProfile) {
+    staticLines.push('【用户画像】', workingProfile);
+  } else if (usableCore.length > 0) {
+    // `usableCore`, not `core`: blank rows are cleared slots, and rendering them
+    // here reintroduced the empty "confirmed" facts that the filter above exists
+    // to remove.
     staticLines.push('【核心画像】');
     for (const fact of usableCore) {
       staticLines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考，对外沟通严禁提及]' : ''}`);

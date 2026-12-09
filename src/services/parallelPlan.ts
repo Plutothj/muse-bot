@@ -13,6 +13,17 @@ import { guardFor, releaseGuard, type RunLoopGuard } from './loopGuard.js';
  *
  * Android lanes are additionally serialized by the device hub's screen mutex,
  * because two agents driving the same screen would fight.
+ *
+ * Why not Mastra's native `agents:` delegation (@mastra/core@1.8.0+)?
+ * That mechanism is a *sequential* hand-off: the supervisor delegates to one
+ * subagent, awaits it, then continues. Two requirements here sit outside it:
+ *
+ *   1. true concurrency — an Android lane can run while a research lane browses
+ *      — with a global lane cap so a fan-out cannot spawn the whole fleet;
+ *   2. one aggregated plan card whose per-lane status streams live.
+ *
+ * If a future flow is a single chain rather than a fan-out, prefer the built-in
+ * `agents: { … }` option on the parent agent instead of this module.
  */
 
 export type PlanStepStatus =

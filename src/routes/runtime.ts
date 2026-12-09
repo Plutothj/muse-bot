@@ -7,8 +7,88 @@ import { listRecentEvents } from '../storage/events.js';
 import { listAuditLogs, rollbackAction } from '../services/rollbackEngine.js';
 import { createMessage } from '../storage/spaces.js';
 import { pushToClients } from '../services/serverPush.js';
+import { getAgentStatus } from '../services/agentStatus.js';
+import { getLiveSnapshot } from '../services/liveContext.js';
+import { listGoals, listApprovals, listFeed, listIdeas } from '../storage/spaces.js';
 
 const runtime = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
+
+// ---------------------------------------------------------------------------
+// Desktop widget snapshot
+// ---------------------------------------------------------------------------
+
+/**
+ * One request that feeds all five Android home-screen widgets.
+ *
+ * The widgets run in a headless task and may fire while the app is dead. Making
+ * each of the five fetch its own endpoint meant five wake-ups per refresh — the
+ * battery cost of a "nice to have" widget is not acceptable. This returns the
+ * union in a single small JSON, assembled from in-memory state plus two cheap
+ * queries.
+ *
+ * Deliberately no expensive work here: no model calls, no network. The budget is
+ * roughly "two indexed selects", so it stays well under 100ms.
+ */
+runtime.get('/widget/snapshot', async (c) => {
+  const [status, snapshot, goals, approvals, feed, ideas] = await Promise.all([
+    Promise.resolve(getAgentStatus()),
+    Promise.resolve(getLiveSnapshot()),
+    listGoals().catch(() => []),
+    listApprovals('pending').catch(() => []),
+    listFeed(1).catch(() => []),
+    listIdeas('active').catch(() => []),
+  ]);
+
+  const activeGoals = goals
+    .filter((goal) => goal.status === 'active' || goal.status === 'needs_input')
+    .slice(0, 4)
+    .map((goal) => {
+      const steps = (goal.steps ?? []) as Array<{ done: boolean }>;
+      return {
+        id: goal.id,
+        title: goal.title,
+        progress: goal.progress,
+        done: steps.filter((step) => step.done).length,
+        total: steps.length,
+      };
+    });
+
+  const latestFeed = feed[0];
+  const nextEvent = snapshot?.calendarHint?.nextEventTitle
+    ? {
+        title: snapshot.calendarHint.nextEventTitle,
+        at: snapshot.calendarHint.nextEventStartAt ?? new Date().toISOString(),
+      }
+    : null;
+
+  return c.json({
+    status: {
+      state: status.state,
+      text: status.statusText,
+      activeTasks: status.activeTaskCount,
+    },
+    pendingApprovals: approvals.slice(0, 3).map((approval) => ({
+      id: approval.id,
+      title: String((approval.payload as { title?: unknown })?.title ?? approval.actionType),
+      service: approval.actionType,
+      risk: String((approval.payload as { riskLevel?: unknown })?.riskLevel ?? 'medium'),
+    })),
+    activeRun: (() => {
+      const run = listActiveRuns()[0];
+      return run ? { label: run.label ?? '处理中', startedAt: new Date(run.startedAt).toISOString() } : null;
+    })(),
+    nextEvent,
+    goals: activeGoals,
+    briefing: latestFeed
+      ? { title: latestFeed.title, bullets: latestFeed.summaryBullets ?? [] }
+      : null,
+    suggestionCount: ideas.length,
+    // Widgets cannot read the theme context either; the server just tells them
+    // whether the user is currently reachable without a buzz.
+    quiet: status.state === 'waiting_approval' || snapshot?.calendarHint?.isInMeetingNow === true,
+    updatedAt: new Date().toISOString(),
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Run control (stop button / panic bar)

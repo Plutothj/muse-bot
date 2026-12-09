@@ -1,0 +1,213 @@
+import { randomUUID } from 'node:crypto'
+import { posix } from 'node:path'
+import { Hono } from 'hono'
+import type { HonoBindings, HonoVariables } from '@mastra/hono'
+
+import {
+  getObjectBytes,
+  getObjectStream,
+  objectStorageEnabled,
+  putObject,
+} from '../storage/object-store.js'
+import { ingestUploadedText } from '../mastra/knowledge.js'
+
+/**
+ * File serving and uploads.
+ *
+ * Split out of `app.ts`, which had grown into a 380-line entry point holding
+ * route bodies, MinIO plumbing and sandbox mirroring side by side. The entry
+ * file now only wires routers together and boots.
+ *
+ * Two path families exist and both are exercised by the phone:
+ *   - `/files/*`  — reads straight out of the AIO sandbox workspace
+ *   - `/uploads*` — versioned uploads, object storage preferred, sandbox as the
+ *                   fallback when object storage is not configured
+ */
+
+const sandboxBase = process.env.AIO_SANDBOX_URL ?? 'http://localhost:8080'
+const sandboxKey = process.env.AIO_SANDBOX_API_KEY
+const workspaceRoot = process.env.AIO_SANDBOX_WORKSPACE ?? '/home/gem/workspace'
+const maxUploadBytes = Number(process.env.MAX_UPLOAD_MB ?? 25) * 1024 * 1024
+
+const INLINE_TYPES: Record<string, string> = {
+  md: 'text/markdown; charset=utf-8',
+  markdown: 'text/markdown; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  html: 'text/html; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  csv: 'text/csv; charset=utf-8',
+}
+
+type FileVersion = {
+  version: number
+  key: string
+  contentType: string
+  size: number
+  createdAt: string
+}
+
+type FileMeta = {
+  name: string
+  versions: FileVersion[]
+}
+
+function safeName(name: string): string {
+  return posix.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.bin'
+}
+
+async function writeMeta(fileId: string, meta: FileMeta): Promise<void> {
+  await putObject(
+    `uploads/${fileId}/meta.json`,
+    new TextEncoder().encode(JSON.stringify(meta)),
+    'application/json',
+  )
+}
+
+async function readMeta(fileId: string): Promise<FileMeta | null> {
+  const bytes = await getObjectBytes(`uploads/${fileId}/meta.json`)
+  if (!bytes) return null
+  return JSON.parse(new TextDecoder().decode(bytes)) as FileMeta
+}
+
+/**
+ * Mirrors an upload into the sandbox workspace.
+ *
+ * The agent's file tools operate on the sandbox filesystem, so a file that only
+ * exists in object storage is invisible to them. A failed mirror is logged and
+ * not fatal: the download path still works through `/uploads/:id`.
+ */
+async function mirrorToSandbox(relative: string, bytes: Uint8Array): Promise<string> {
+  const path = `${workspaceRoot}/uploads/${relative}`
+  const response = await fetch(new URL('/v1/file/write', sandboxBase), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(sandboxKey ? { 'X-AIO-API-Key': sandboxKey } : {}),
+    },
+    body: JSON.stringify({
+      file: path,
+      content: Buffer.from(bytes).toString('base64'),
+      encoding: 'base64',
+    }),
+  })
+  if (!response.ok) throw new Error(`sandbox write failed: ${response.status}`)
+  return path
+}
+
+const files = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>()
+
+files.get('/files/*', async (c) => {
+  const relative = decodeURIComponent(c.req.path.slice('/files/'.length))
+  const filePath = posix.normalize(posix.join(workspaceRoot, relative))
+  if (!filePath.startsWith(`${workspaceRoot}/`)) {
+    return c.json({ error: 'Path is outside the sandbox workspace' }, 400)
+  }
+
+  const url = new URL('/v1/file/download', sandboxBase)
+  url.searchParams.set('path', filePath)
+
+  const upstream = await fetch(url, {
+    headers: sandboxKey ? { 'X-AIO-API-Key': sandboxKey } : {},
+  })
+  if (!upstream.ok) {
+    return c.json({ error: `Sandbox file error: ${upstream.status}` }, upstream.status as 404)
+  }
+
+  const filename = posix.basename(filePath)
+  const download = c.req.query('download') === '1'
+  const extension = filename.split('.').pop()?.toLowerCase() ?? ''
+  const contentType = download
+    ? 'application/octet-stream'
+    : INLINE_TYPES[extension] ?? 'application/octet-stream'
+
+  c.header('Content-Type', contentType)
+  c.header('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${filename}"`)
+  return c.body(await upstream.arrayBuffer())
+})
+
+files.post('/uploads', async (c) => {
+  const form = await c.req.formData()
+  const file = form.get('file')
+  if (!(file instanceof File)) return c.json({ error: 'file field is required' }, 400)
+  if (file.size > maxUploadBytes) return c.json({ error: 'file too large' }, 413)
+
+  const name = safeName(file.name || 'upload.bin')
+  const fileId = randomUUID()
+  const contentType = file.type || 'application/octet-stream'
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const key = `uploads/${fileId}/v1`
+
+  let storage = 'sandbox'
+  if (objectStorageEnabled) {
+    await putObject(key, bytes, contentType)
+    await writeMeta(fileId, {
+      name,
+      versions: [
+        {
+          version: 1,
+          key,
+          contentType,
+          size: bytes.byteLength,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    })
+    storage = 'minio'
+  }
+
+  let sandboxPath: string | null = null
+  try {
+    sandboxPath = await mirrorToSandbox(`${fileId}/v1/${name}`, bytes)
+  } catch (error) {
+    console.warn('[upload] sandbox mirror failed', error)
+  }
+
+  // Text files are also indexed so the agent can answer from their contents
+  // without a separate "read this file" turn.
+  const extension = name.split('.').pop()?.toLowerCase() ?? ''
+  const isText =
+    contentType.startsWith('text/') || ['md', 'markdown', 'txt', 'csv', 'json'].includes(extension)
+  if (isText) {
+    try {
+      await ingestUploadedText(fileId, name, new TextDecoder().decode(bytes))
+    } catch (error) {
+      console.warn('[upload] knowledge ingest failed', error)
+    }
+  }
+
+  // Always hand back the API path: /uploads/:id proxies the object, so the
+  // device never needs network access to MinIO itself.
+  const url = objectStorageEnabled ? `/uploads/${fileId}` : `/files/uploads/${fileId}/v1/${name}`
+  return c.json({ fileId, name, version: 1, url, sandboxPath, storage })
+})
+
+files.get('/uploads/:fileId', async (c) => {
+  if (!objectStorageEnabled) return c.json({ error: 'object storage is not configured' }, 400)
+  const meta = await readMeta(c.req.param('fileId'))
+  if (!meta) return c.json({ error: 'file not found' }, 404)
+  const latest = meta.versions[meta.versions.length - 1]
+  const download = c.req.query('download') === '1'
+
+  // Proxy the bytes rather than redirecting to MinIO. A signed URL points at
+  // the internal endpoint (e.g. minio:9000), which the phone cannot resolve;
+  // proxying also keeps the object private behind BOT_API_TOKEN.
+  const object = await getObjectStream(latest.key)
+  if (!object) return c.json({ error: 'object not found' }, 404)
+
+  c.header('Content-Type', latest.contentType || 'application/octet-stream')
+  c.header(
+    'Content-Disposition',
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(meta.name)}"`,
+  )
+  if (object.contentLength) c.header('Content-Length', String(object.contentLength))
+  return c.body(object.body)
+})
+
+files.get('/uploads/:fileId/versions', async (c) => {
+  if (!objectStorageEnabled) return c.json({ error: 'object storage is not configured' }, 400)
+  const meta = await readMeta(c.req.param('fileId'))
+  if (!meta) return c.json({ error: 'file not found' }, 404)
+  return c.json({ fileId: c.req.param('fileId'), name: meta.name, versions: meta.versions })
+})
+
+export default files

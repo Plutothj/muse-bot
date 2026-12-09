@@ -1,5 +1,7 @@
 import { Agent } from '@mastra/core/agent';
 import { Memory } from '@mastra/memory';
+import { LibSQLStore } from '@mastra/libsql';
+import { ToolCallFilter } from '@mastra/core/processors';
 
 import { defaultModel, fastModel } from '../config.js';
 import { personalKnowledge, PERSONAL_SCOPE } from '../knowledge.js';
@@ -23,10 +25,22 @@ import { uiTools } from '../tools/uiTools.js';
  * into the prompt on top of that; together they implement the L0/OM split in
  * the memory spec.
  *
+ * `storage` is NOT optional in practice: without it the conversation history and
+ * every observation live in process memory only, so a restart (`tsx watch`, a
+ * deploy, a crash) silently erases months of context and the agent re-greets the
+ * user as a stranger. The store is the same LibSQL database the rest of the app
+ * uses, so this also keeps memory next to `chat_messages` instead of in a
+ * second, invisible database.
+ *
  * The Observer/Reflector run on the fast tier: summarizing is mechanical work
  * and should never cost frontier prices.
  */
 const memory = new Memory({
+  storage: new LibSQLStore({
+    id: 'muse-agent-memory',
+    url: process.env.TURSO_DATABASE_URL ?? 'file:./mastra.db',
+    authToken: process.env.TURSO_AUTH_TOKEN,
+  }),
   options: {
     observationalMemory: {
       enabled: true,
@@ -45,6 +59,41 @@ const memory = new Memory({
       // Replay budget sits well under the 24k-32k total input target, leaving
       // room for the static prefix, observations and the live context block.
       maxTokens: 12_000,
+    },
+    /**
+     * Persistent user facts, managed by Mastra.
+     *
+     * This replaces the hand-rolled `memory_facts` extraction pipeline: the
+     * agent updates this block itself through a built-in tool, and the template
+     * doubles as the extraction schema (Mastra prompts the model with it).
+     *
+     * `resource` scope is correct here: the profile is about the *user*, not
+     * this one thread, so it must survive across conversations.
+     */
+    workingMemory: {
+      enabled: true,
+      scope: 'resource',
+      template: `# 用户画像
+- **称呼**:
+- **性别**:
+- **年龄段**:
+- **身高(cm)**:
+- **体重(kg)**:
+- **作息**: 起床 / 就寝
+- **运动习惯**:
+- **饮食偏好与忌口**:
+- **职业**:
+- **通勤方式**:
+- **常住城市**:
+- **常去地点**:
+- **其他长期偏好**:
+
+# 注意事项
+- 只记录用户亲口说过的事实，绝不推测。
+- 身高、体重、性别、年龄属于敏感信息，不要主动对外提及。
+- 不记录密码、验证码、银行卡、身份证、API 密钥。
+- 用户说"忘掉"时，把对应条目清空，不要保留痕迹。
+`,
     },
   },
 });
@@ -126,4 +175,16 @@ export const museAgent = new Agent({
   knowledge: personalKnowledge,
   scopes: [PERSONAL_SCOPE],
   memory,
+  /**
+   * Old tool calls/results are dropped from the prompt, not from storage.
+   *
+   * This is Mastra's own `ToolCallFilter`: it runs at the prompt stage, so the
+   * stored messages and the UI history keep everything, and it always removes a
+   * call together with its result (a dangling half-pair is a provider error).
+   * `filterAfterToolSteps: 2` keeps the two most recent tool-producing steps —
+   * the agent needs those to act on what it just learned.
+   */
+  inputProcessors: [
+    new ToolCallFilter({ filterAfterToolSteps: 2, preserveModelOutput: true }) as never,
+  ],
 });

@@ -10,6 +10,21 @@ import { routerModel } from '../config.js';
  * Memory, which requires a threadId in the request context, so classifying
  * there threw on every call and silently degraded to `standard`. A dedicated
  * agent with no memory and no tools keeps routing cheap and side-effect free.
+ *
+ * ## Why not Mastra's built-in `ModelSelectionProcessor`?
+ *
+ * Checked and rejected — don't "simplify" this away without re-checking:
+ *
+ *   - Its `model` option requires a `DecisionModelV4` / `EvaluationModelV4`.
+ *     A `'provider/model'` string is explicitly unsupported, and this deployment
+ *     routes third-party OpenAI-compatible models, which don't expose that
+ *     interface. Adapting one would be more custom code than this agent.
+ *   - It only swaps the model. This router must also return a step/token budget
+ *     (`TIER_LIMITS` needs `maxSteps`) and the `suggestPlan` flag the chat route
+ *     uses to decide whether to hint at parallel dispatch.
+ *
+ * If the provider constraint is ever solved upstream, revisit: `choices` +
+ * `onDecision` would replace most of `services/intentRouter.ts`.
  */
 export const intentRouterSchema = z.object({
   tier: z.enum(['fast', 'standard', 'heavy', 'android']),

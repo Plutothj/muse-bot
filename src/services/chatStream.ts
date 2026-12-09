@@ -15,9 +15,9 @@ import { accountTokens, finishRun, registerRun, TIER_LIMITS } from './runRegistr
 import { guardFor, releaseGuard } from './loopGuard.js';
 import { recordUsage, usageFromChunk } from './tokenBudget.js';
 import { routeIntent } from './intentRouter.js';
-import { clearToolResults, describeClearResult } from './toolResultClearing.js';
-import { spillToolResult } from './toolResultSpill.js';
 import { recordTrace } from './skillCrystallizer.js';
+import { retrieveMemory } from './memoryRetriever.js';
+import { buildProfileAskHint, buildProfileSummary } from './userProfile.js';
 import { deliverToUser } from '../ws/deviceHub.js';
 
 /**
@@ -307,6 +307,29 @@ export async function chatStreamHandler(c: Context) {
   const agent = mastra.getAgent('museAgent');
   const contextPatch = promptContextFromSnapshot(getLiveSnapshot());
 
+  /**
+   * Recalled memory + profile nudge are computed here, not inside the agent's
+   * `instructions` callback, for two reasons:
+   *
+   *  1. `context` is built before `agent.stream()` is called, so a callback that
+   *     runs later cannot fill it in.
+   *  2. Both depend on the current question, so they must be injected beside the
+   *     user turn rather than into the cached system prefix.
+   *
+   * The agent still calls `retrieveMemory` itself for the *static* half — that
+   * is the part that may legitimately live in the prefix.
+   */
+  const memoryRecall = await retrieveMemory({ query: prompt }).catch((error) => {
+    console.warn('[chatStream] dynamic memory recall failed', error);
+    return null;
+  });
+  const profileAskHint = await buildProfileSummary(prompt)
+    .then((summary) => buildProfileAskHint(summary))
+    .catch((error) => {
+      console.warn('[chatStream] profile hint failed', error);
+      return undefined;
+    });
+
   // Persist both sides before streaming so a mid-stream reconnect always has a
   // row to resume from.
   await createMessage({
@@ -401,18 +424,35 @@ export async function chatStreamHandler(c: Context) {
           // final turn is an answer.
           prepareStep: ({ stepNumber }: { stepNumber: number }) =>
             stepNumber >= limits.maxSteps - 1 ? { toolChoice: 'none' as const } : undefined,
-          // The volatile device snapshot rides in as the message immediately
-          // before the user turn. Putting it in the system prompt would
-          // invalidate the cached prefix on every battery tick.
+          // These system blocks ride immediately before the user turn: they
+          // change per turn, so keeping them out of the system prompt is what
+          // preserves the provider's cached prefix.
           //
-          // Tool-result clearing runs over this same injected context: older
-          // results collapse to a placeholder, oversized ones are truncated
-          // and their full body is written to the sandbox.
+          //  1. the volatile device snapshot (a battery tick must not bust cache)
+          //  2. recollection + recent episodes for *this question*
+          //  3. the "you may ask one profile question" nudge, if any
+          //  4. the plan hint when the router judged the turn splittable
           context: (() => {
             const injected: Array<{ role: 'system'; content: string }> = [];
             if (contextPatch) {
               injected.push({ role: 'system', content: buildLiveContextBlock(contextPatch) });
             }
+
+            // Memory recall is query-dependent (`recalledFacts`, `episodes`), so
+            // it belongs here and never in the system prompt. Running it here
+            // rather than in the agent's `instructions` callback also means the
+            // answer is ready before the stream call is constructed.
+            if (memoryRecall?.dynamicText) {
+              injected.push({
+                role: 'system',
+                content: `<recalled_memory>\n${memoryRecall.dynamicText}\n</recalled_memory>`,
+              });
+            }
+
+            if (profileAskHint) {
+              injected.push({ role: 'system', content: `<profile_hint>${profileAskHint}</profile_hint>` });
+            }
+
             // The router already judged this turn splittable; saying so here
             // (rather than guessing again in the prompt) is what turns the
             // decision into an actual parallel dispatch instead of a hint.
@@ -423,17 +463,7 @@ export async function chatStreamHandler(c: Context) {
                   '<plan_hint>本轮请求包含可并行分支，请用 dispatch_parallel_plan 拆成 2-6 条互不依赖的泳道，不要串行挨个做。</plan_hint>',
               });
             }
-            const cleared = clearToolResults(injected, {
-              spill: (entry) => {
-                void spillToolResult(entry).catch((error) =>
-                  console.warn('[chatStream] tool result spill failed', error),
-                );
-              },
-            });
-            if (cleared.cleared > 0 || cleared.truncated > 0) {
-              console.log(`[chatStream] ${describeClearResult(cleared)}`);
-            }
-            return injected.length > 0 ? cleared.messages : undefined;
+            return injected.length > 0 ? injected : undefined;
           })(),
           // Step guard: stop retrying, and force a summary on the last step
           // instead of ending with a half-finished tool loop.

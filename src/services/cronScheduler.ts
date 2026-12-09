@@ -291,7 +291,28 @@ export async function startScheduler(): Promise<void> {
   track('memory-tidy', new Cron('0 3 * * *', { timezone, protect: true }, () => void nightlyMemoryTidy()));
 
   await syncWorkflowSchedules();
-  console.log('[cron] scheduler started (08:00 brief, 21:30 recap, 03:00 memory tidy)');
+  // Deferred notices blocked by a meeting/drive/quiet hours are retried every
+  // 10 minutes. The drain re-runs the full Silence Gate, so a still-blocked
+  // context simply keeps waiting rather than forcing a delivery.
+  track(
+    'deferred-drain',
+    new Cron('*/10 * * * *', { timezone, protect: true }, () => void drainDeferred()),
+  );
+  console.log(
+    '[cron] scheduler started (08:00 brief, 21:30 recap, 03:00 memory tidy, deferred retry every 10m)',
+  );
+}
+
+async function drainDeferred(): Promise<void> {
+  try {
+    const { drainDeferredNotices } = await import('./proactiveDelivery.js');
+    const result = await drainDeferredNotices();
+    if (result.delivered > 0) {
+      console.log(`[cron] deferred notices delivered: ${result.delivered}`);
+    }
+  } catch (error) {
+    console.warn('[cron] deferred drain failed', error);
+  }
 }
 
 export function stopScheduler(): void {

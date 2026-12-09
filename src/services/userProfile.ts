@@ -158,14 +158,75 @@ function asText(fact: MemoryFact): string {
 }
 
 /**
+ * Maps a PROFILE_FIELDS key to the label the WorkingMemory template uses.
+ *
+ * WorkingMemory stores one Markdown block, so the profile card is built by
+ * scanning the block's `- **label**: value` lines rather than querying rows.
+ * The labels here must match `muse-agent.ts`'s template exactly.
+ */
+const TEMPLATE_LABELS: Record<string, string> = {
+  display_name: '称呼',
+  gender: '性别',
+  age_range: '年龄段',
+  height_cm: '身高(cm)',
+  weight_kg: '体重(kg)',
+  wake_time: '作息',
+  sleep_time: '作息',
+  exercise_habit: '运动习惯',
+  diet_preference: '饮食偏好与忌口',
+  occupation: '职业',
+  commute_mode: '通勤方式',
+  work_location: '常去地点',
+  home_city: '常住城市',
+};
+
+/**
+ * Reads the working-memory block from Mastra.
+ *
+ * Lazily imported: this module is used by `muse-agent`'s prompt assembly, so a
+ * static import would cycle. A failure here degrades to "profile unknown",
+ * which only means the agent asks a few more questions — never an error.
+ */
+async function readWorkingMemoryBlock(): Promise<string | null> {
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const agent = mastra.getAgent('museAgent');
+    const agentMemory = await agent.getMemory();
+    if (!agentMemory) return null;
+    const block = await agentMemory.getWorkingMemory({ threadId: 'main', resourceId: 'owner' });
+    return block?.trim() ? block : null;
+  } catch (error) {
+    console.warn('[profile] working memory unavailable', error);
+    return null;
+  }
+}
+
+/** Pulls `- **label**: value` out of the working-memory Markdown block. */
+function valueFromBlock(block: string | null, label: string): string | null {
+  if (!block) return null;
+  // Tolerates `- **称呼**: 小王` and `- **称呼**：小王` (both colon widths).
+  const pattern = new RegExp(`\\*\\*${label.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\*\\*\\s*[:：]\\s*(.+)`);
+  const match = block.match(pattern);
+  const value = match?.[1]?.trim();
+  return value && value.length > 0 ? value : null;
+}
+
+/**
  * Computes what is known and what is worth asking.
+ *
+ * The profile source is Mastra `WorkingMemory` — the same block the agent sees
+ * and updates itself. It used to be derived from `memory_facts`, which meant the
+ * settings card and the model could disagree about what was known.
  *
  * `turnText` is the current user message: contextual fields (height, weight,
  * age) are only considered askable when the turn is already about fitness,
  * food or health, so the agent never opens with "你多重".
  */
 export async function buildProfileSummary(turnText?: string): Promise<ProfileSummary> {
-  const facts = await listFacts();
+  const [block, facts] = await Promise.all([readWorkingMemoryBlock(), listFacts()]);
+
+  // Facts remain a fallback for installs that predate WorkingMemory and for
+  // console edits the agent has not folded into the block yet.
   const byKey = new Map<string, MemoryFact>();
   for (const fact of facts) byKey.set(fact.factKey, fact);
 
@@ -176,10 +237,13 @@ export async function buildProfileSummary(turnText?: string): Promise<ProfileSum
   const missing: ProfileGap[] = [];
 
   for (const field of PROFILE_FIELDS) {
+    const fromMemory = valueFromBlock(block, TEMPLATE_LABELS[field.key] ?? field.label);
     const fact = byKey.get(field.key);
-    if (fact) {
+    const content = fromMemory ?? (fact ? asText(fact) : null);
+
+    if (content) {
       earned += field.weight;
-      filled.push({ key: field.key, label: field.label, content: asText(fact) });
+      filled.push({ key: field.key, label: field.label, content });
     } else {
       missing.push({ ...field, status: 'missing' });
     }
