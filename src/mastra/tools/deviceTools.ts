@@ -47,6 +47,42 @@ const APPROVAL_GATED = new Set([
   'device.place_call',
 ]);
 
+/**
+ * Numbers the cloud refuses to dial, mirroring `PhoneCommsHelper.kt`.
+ *
+ * The phone validates these too, and that is the layer that actually matters —
+ * it is the one that can place a call. This copy exists so an emergency number
+ * never even reaches the device: a defence in depth on the one action where
+ * being wrong is unrecoverable. Keep the two lists identical.
+ */
+const EMERGENCY_NUMBERS = new Set([
+  '110', '119', '120', '122', // mainland China
+  '112', // GSM international
+  '911', '999', '000', // US / UK / AU
+]);
+
+/** Premium / billed service prefixes (mainland). */
+const PREMIUM_PREFIXES = ['400', '95', '96', '168'];
+
+/** Returns a refusal reason, or null when the number is safe to use. */
+export function screenNumber(raw: unknown): string | null {
+  const number = String(raw ?? '').trim();
+  if (!number) return '号码为空';
+  const digits = number.replace(/\D/g, '');
+  if (digits.length < 3) return '号码太短，无法识别';
+  if (digits.length > 20) return '号码过长，无法识别';
+
+  // Compare the national significant part so "+86110" is caught as 110.
+  const national = digits.replace(/^86/, '').replace(/^0/, '');
+  if (EMERGENCY_NUMBERS.has(national) || EMERGENCY_NUMBERS.has(digits)) {
+    return '紧急号码必须由你本人手动拨打，Muse 不会代为呼出';
+  }
+  if (PREMIUM_PREFIXES.some((prefix) => digits.startsWith(prefix))) {
+    return '该号码可能是付费服务号，请手动确认后再拨';
+  }
+  return null;
+}
+
 const deviceToolSchema = z.object({
   tool: z.enum(DEVICE_TOOLS).describe('Which device capability to invoke'),
   args: z
@@ -95,6 +131,14 @@ export const callAndroidDevice = createTool({
       if (!approval || approval.status !== 'approved') {
         return { ok: false, message: '审批未通过或已过期，已拒绝下发该指令' };
       }
+    }
+
+    // Number screening happens before anything leaves the server, so an
+    // emergency or premium number is refused even if the phone is offline or
+    // its own guard were ever weakened.
+    if (input.tool === 'device.send_sms' || input.tool === 'device.place_call') {
+      const refusal = screenNumber((input.args as Record<string, unknown>).phoneNumber);
+      if (refusal) return { ok: false, message: refusal };
     }
 
     try {

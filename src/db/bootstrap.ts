@@ -237,6 +237,27 @@ const statements: string[] = [
     background_paused INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL
   )`,
+
+  // ---- Proactive delivery state ----
+  `CREATE TABLE IF NOT EXISTS proactive_cooldowns (
+    event_type TEXT PRIMARY KEY,
+    last_delivered_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS proactive_daily_budget (
+    date_key TEXT PRIMARY KEY,
+    interruptions INTEGER DEFAULT 0,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS proactive_deferred (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    deliver_after TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_proactive_deferred_due ON proactive_deferred(deliver_after)`,
 ];
 
 let initialized: Promise<void> | null = null;
@@ -253,6 +274,57 @@ async function run(): Promise<void> {
   await ensureColumn('user_workflows', 'consecutive_failures', 'INTEGER DEFAULT 0');
   // Per-connector read/write switches (see userSettings in schema.ts).
   await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
+
+  await recoverInterruptedStreams();
+}
+
+/**
+ * Marks chat turns that were mid-stream when the process died.
+ *
+ * A row stuck at `status = 'streaming'` renders as a permanently loading bubble:
+ * the client sees a message with no final parts and waits for chunks that will
+ * never arrive. Nothing is going to resume it — the model loop died with the
+ * process — so boot flips it to `interrupted` and appends a note to the parts so
+ * the transcript explains itself instead of looking broken.
+ *
+ * Runs on every boot and is idempotent: a healthy run never leaves a streaming
+ * row behind, because `finalizeMessage` always flips the status in `finally`.
+ */
+async function recoverInterruptedStreams(): Promise<void> {
+  try {
+    const rows = await db.all<{ id: string; parts_json: string }>(
+      sql`SELECT id, parts_json FROM chat_messages WHERE status = 'streaming'`,
+    );
+    if (!rows || rows.length === 0) return;
+
+    const note =
+      '（服务重启，本次回复在此中断。可以让我继续，或重新提问。）';
+    for (const row of rows) {
+      let parts: unknown[] = [];
+      try {
+        parts = JSON.parse(row.parts_json) as unknown[];
+      } catch {
+        parts = [];
+      }
+      // Only append when there is real content: an empty streaming row was a
+      // request that never produced anything, and a lone note reads as noise.
+      const nextParts =
+        parts.length > 0 ? [...parts, { type: 'text', text: `\n\n${note}` }] : parts;
+
+      await db.run(sql`
+        UPDATE chat_messages
+        SET status = 'interrupted', parts_json = ${JSON.stringify(nextParts)}
+        WHERE id = ${row.id} AND status = 'streaming'
+      `);
+    }
+
+    // A thread whose turn died must not keep the header spinning.
+    await db.run(sql`UPDATE threads SET status = 'idle' WHERE status = 'running'`);
+    console.log(`[boot] recovered ${rows.length} interrupted chat stream(s)`);
+  } catch (error) {
+    // Recovery is best-effort: a failure here must never stop the server booting.
+    console.warn('[boot] interrupted stream recovery failed', error);
+  }
 }
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {

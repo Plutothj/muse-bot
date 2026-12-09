@@ -43,7 +43,9 @@ export type DailyBudgetState = {
 };
 
 function budgetLimit(): number {
-  return Number(process.env.PROACTIVE_DAILY_BUDGET ?? 8);
+  // Spec default is 4 interruptions/day. Eight was a placeholder that let the
+  // assistant talk over the user more than the "懂分寸" contract allows.
+  return Number(process.env.PROACTIVE_DAILY_BUDGET ?? 4);
 }
 
 export async function readDailyBudget(now = new Date()): Promise<DailyBudgetState> {

@@ -6,7 +6,7 @@ import { ToolCallFilter } from '@mastra/core/processors';
 
 import { defaultModel, fastModel } from '../config.js';
 import { personalKnowledge, PERSONAL_SCOPE } from '../knowledge.js';
-import { getAioSandboxTools } from '../mcp/aio-sandbox.js';
+import { getSupervisorSandboxTools } from '../mcp/aio-sandbox.js';
 import { buildStaticSystemPrompt, type MusePromptContext } from '../prompts/systemPrompt.js';
 import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
@@ -205,7 +205,11 @@ export const museAgent = new Agent({
   },
   model: defaultModel,
   tools: {
-    ...(await getAioSandboxTools()),
+    // Read-only sandbox views only. The other 25 tools (bash, code exec, file
+    // writes, the whole browser driver) stay with the sub-agents — the
+    // supervisor delegates instead of doing, which also keeps ~25 tool schemas
+    // out of every turn.
+    ...(await getSupervisorSandboxTools()),
     ...uiTools,
     ...deviceTools,
     // DeepSeek web search: the only way the agent sees anything newer than its
