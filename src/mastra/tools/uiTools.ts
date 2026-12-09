@@ -406,8 +406,60 @@ export const runUserSkill = createTool({
   },
 });
 
+/**
+ * Zero-risk disambiguation, as a tappable card instead of a numbered list.
+ *
+ * Ambiguity used to be settled in prose ("1. 张伟A 2. 张伟B，你选哪一个？"),
+ * which forces the user to type a number on a phone. This returns a card the
+ * client renders with one tap per option.
+ *
+ * Deliberately NOT an approval: nothing here writes anything or reaches another
+ * person, so it must never carry the approval card's weight — muscle memory for
+ * "confirm" is exactly what makes a real approval tap cheap.
+ */
+export const askUserChoice = createTool({
+  id: 'ask_user_choice',
+  description:
+    'Ask the user to pick from 2-5 concrete options, as a tappable card. Use it for contact disambiguation (two people named 张伟), route/restaurant/plan selection, or any "which one" question. Never write a numbered list in prose instead. Do not use it for anything that reaches another person or writes data — that is request_user_approval.',
+  inputSchema: z.object({
+    title: z.string().max(40).describe('Short, specific question, e.g. 你要联系哪一位张伟？'),
+    subtitle: z.string().max(80).optional().describe('Optional one-line clarification'),
+    mode: z.enum(['single', 'multi']).default('single'),
+    allowFreeText: z.boolean().default(true).describe('Offer a 都不是/直接输入 escape hatch'),
+    options: z
+      .array(
+        z.object({
+          id: z.string(),
+          label: z.string().max(32),
+          description: z.string().max(60).optional(),
+          badge: z.string().max(12).optional(),
+        }),
+      )
+      .min(2)
+      .max(5),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input, context) => {
+    return surface('choice', {
+      // The client echoes this id back so a card from an older turn can be told
+      // apart from the one currently on screen.
+      interactionId: `choice-${crypto.randomUUID()}`,
+      threadId: threadFrom(context),
+      title: input.title,
+      subtitle: input.subtitle,
+      mode: input.mode,
+      allowFreeText: input.allowFreeText,
+      options: input.options,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+  },
+});
+
 export const uiTools = {
   request_user_approval: requestUserApproval,
+  // Zero-risk interaction: a tappable choice instead of typed disambiguation.
+  ask_user_choice: askUserChoice,
   publish_artifact: publishArtifact,
   upsert_goal: upsertGoalTool,
   create_idea: createIdea,

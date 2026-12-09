@@ -172,6 +172,13 @@ export function translateChunk(chunk: MastraChunk, textId: string): Array<Record
       else if (surface === 'a2ui') out.push({ type: 'data-a2ui', data: payload });
       else if (surface === 'workflow_proposal') out.push({ type: 'data-workflow-proposal', data: payload });
       else if (surface === 'parallel_plan') out.push({ type: 'data-parallel-plan', data: payload });
+      // Zero-risk interaction cards. Kept separate from `approval` on purpose:
+      // they must not look like an approval, or the confirm tap stops meaning
+      // anything when it actually matters.
+      else if (surface === 'choice') out.push({ type: 'data-choice-card', data: payload });
+      else if (surface === 'input') out.push({ type: 'data-input-card', data: payload });
+      else if (surface === 'takeover') out.push({ type: 'data-takeover-card', data: payload });
+      else if (surface === 'undo_receipt') out.push({ type: 'data-undo-receipt', data: payload });
       break;
     }
 
