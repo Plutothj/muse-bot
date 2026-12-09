@@ -1,6 +1,6 @@
 import { Agent } from '@mastra/core/agent';
 
-import { heavyModel } from '../config.js';
+import { defaultModel } from '../config.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { itineraryTools } from '../tools/itineraryTools.js';
 
@@ -74,7 +74,7 @@ export const itineraryAgent = new Agent({
   description:
     'Plans trips and commutes: resolves destinations, computes live travel time per leg, back-calculates when to leave, and sets alarms or writes the plan to the Feed.',
   instructions: INSTRUCTIONS,
-  model: heavyModel,
+  model: defaultModel,
   tools: {
     ...itineraryTools,
     // Needed so the plan ends with a real alarm on the phone, not just advice.

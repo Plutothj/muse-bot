@@ -1,0 +1,50 @@
+# Muse backend behind an existing Nginx.
+#
+# Install as /etc/nginx/conf.d/muse.conf (or sites-available/muse + symlink),
+# then:
+#   sudo nginx -t && sudo systemctl reload nginx
+#   sudo certbot --nginx -d __DOMAIN__
+#
+# The app container is published on 127.0.0.1:__APP_PORT__, so it never
+# conflicts with the nginx instance that already owns :80/:443.
+#
+# If nginx itself runs in Docker, replace 127.0.0.1 with the host gateway
+# (host.docker.internal) and attach the nginx container to a network that can
+# reach it; the default template assumes host-installed nginx.
+
+map $http_upgrade $muse_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __DOMAIN__;
+
+    # Upload limit is above the app's MAX_UPLOAD_MB (25 by default).
+    client_max_body_size 30m;
+
+    location / {
+        proxy_pass http://127.0.0.1:__APP_PORT__;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+
+        # WebSocket (/v1/ws) and normal HTTP share this block.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $muse_connection_upgrade;
+
+        # SSE chat streams and large uploads must not be buffered by nginx.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

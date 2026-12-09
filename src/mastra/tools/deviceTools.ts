@@ -72,6 +72,10 @@ const PREMIUM_PREFIXES = ['400', '95', '96', '168'];
 export function screenNumber(raw: unknown): string | null {
   const number = String(raw ?? '').trim();
   if (!number) return '号码为空';
+  // The local PII shield sends `[PHONE_1]`; the phone restores the real number
+  // and re-runs the emergency/premium screen in Kotlin before dialing. Server-
+  // side digit screening cannot see through the placeholder.
+  if (/^\[(?:PHONE|PERSON|ADDR|ID|BANK|EMAIL)_\d+\]$/.test(number)) return null;
   const digits = number.replace(/\D/g, '');
   if (digits.length < 3) return '号码太短，无法识别';
   if (digits.length > 20) return '号码过长，无法识别';

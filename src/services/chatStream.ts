@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import { RequestContext } from '@mastra/core/request-context';
-import { createUIMessageStream, createUIMessageStreamResponse } from 'ai';
+import { createUIMessageStream, createUIMessageStreamResponse, type ModelMessage } from 'ai';
 
 import { getLiveSnapshot } from './liveContext.js';
 import { buildLiveContextBlock } from '../mastra/prompts/systemPrompt.js';
@@ -120,6 +120,102 @@ function extractLastUserId(messages: unknown): string | undefined {
   return undefined;
 }
 
+type ImageAttachment = { url: string; mediaType: string };
+
+/** File parts on the newest user message that represent images. */
+function extractImageAttachments(messages: unknown): ImageAttachment[] {
+  if (!Array.isArray(messages)) return [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as { role?: string; parts?: unknown } | null;
+    if (!message || message.role !== 'user') continue;
+    if (!Array.isArray(message.parts)) return [];
+    const images: ImageAttachment[] = [];
+    for (const raw of message.parts) {
+      if (!raw || typeof raw !== 'object') continue;
+      const part = raw as Record<string, unknown>;
+      if (part.type !== 'file') continue;
+      const url = typeof part.url === 'string' ? part.url.trim() : '';
+      const mediaType = typeof part.mediaType === 'string' ? part.mediaType : '';
+      if (!url || (mediaType && !mediaType.startsWith('image/'))) continue;
+      images.push({ url, mediaType: mediaType || 'image/jpeg' });
+      if (images.length >= 3) break;
+    }
+    return images;
+  }
+  return [];
+}
+
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_MODEL_IMAGES = 3;
+
+/**
+ * Turns uploaded image URLs into data URLs for the model provider.
+ *
+ * `/uploads` and `/files` are token-protected, so a third-party model provider
+ * cannot fetch them directly. Reading the same-origin URL here keeps the file
+ * behind app auth and lets us enforce a byte cap before it enters the prompt.
+ * A failed attachment degrades to text instead of failing the turn.
+ */
+async function loadImageParts(
+  images: ImageAttachment[],
+  requestUrl: string,
+  authorization: string | undefined,
+): Promise<Array<{ type: 'image'; image: string; mediaType: string }>> {
+  const origin = new URL(requestUrl).origin;
+  const parts: Array<{ type: 'image'; image: string; mediaType: string }> = [];
+
+  for (const image of images.slice(0, MAX_MODEL_IMAGES)) {
+    try {
+      if (image.url.startsWith('data:image/')) {
+        parts.push({ type: 'image', image: image.url, mediaType: image.mediaType });
+        continue;
+      }
+      const absolute = new URL(image.url, requestUrl);
+      if (absolute.origin !== origin) {
+        console.warn('[chatStream] skipped cross-origin image attachment');
+        continue;
+      }
+      const response = await fetch(absolute, {
+        headers: authorization ? { Authorization: authorization } : undefined,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        console.warn('[chatStream] image attachment fetch failed', response.status);
+        continue;
+      }
+      const mediaType = (response.headers.get('content-type') ?? image.mediaType).split(';')[0];
+      if (!mediaType.startsWith('image/')) continue;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+        console.warn('[chatStream] image attachment skipped', bytes.byteLength);
+        continue;
+      }
+      parts.push({
+        type: 'image',
+        image: `data:${mediaType};base64,${Buffer.from(bytes).toString('base64')}`,
+        mediaType,
+      });
+    } catch (error) {
+      console.warn('[chatStream] image attachment load failed', error);
+    }
+  }
+  return parts;
+}
+
+/** Builds the model input: plain text unless uploaded images are present. */
+function buildModelInput(
+  prompt: string,
+  imageParts: Array<{ type: 'image'; image: string; mediaType: string }>,
+): string | ModelMessage[] {
+  if (imageParts.length === 0) return prompt;
+  return [
+    {
+      role: 'user',
+      content: [{ type: 'text', text: prompt }, ...imageParts],
+    },
+  ];
+}
+
 /** Human labels for the progress chip shown above the stream. */
 const TOOL_LABELS: Record<string, string> = {
   // Conversation / orchestration.
@@ -140,13 +236,13 @@ const TOOL_LABELS: Record<string, string> = {
   web_search: '搜索网页',
   knowledge_search: '检索个人知识库',
   knowledge_read: '读取知识文档',
+  // Deterministic arithmetic.
+  calculate: '计算数值',
   // Location / weather / itinerary.
   resolve_location: '解析位置',
   search_nearby_places: '搜索附近地点',
   estimate_route: '估算路线',
   local_weather: '读取本地天气',
-  'get-weather': '查询天气',
-  'fetch-weather': '查询天气',
   resolve_place: '解析地点',
   plan_leg: '规划路段',
   plan_trip: '规划行程',
@@ -369,6 +465,15 @@ export async function chatStreamHandler(c: Context) {
   const prompt = body.message?.trim() || extractPrompt(body.messages);
   if (!prompt) return c.json({ error: 'message is required' }, 400);
 
+  // Uploaded images ride as file parts. Start reading them immediately so the
+  // storage fetch overlaps intent routing and memory recall.
+  const imageAttachments = extractImageAttachments(body.messages);
+  const imagePartsPromise = loadImageParts(
+    imageAttachments,
+    c.req.url,
+    c.req.header('Authorization'),
+  );
+
   const threadId = body.threadId ?? 'main';
   const resourceId = body.resourceId ?? 'owner';
   const assistantMessageId = body.messageId ?? `msg-${crypto.randomUUID()}`;
@@ -424,7 +529,16 @@ export async function chatStreamHandler(c: Context) {
       id: userMessageId,
       threadId,
       role: 'user',
-      parts: [{ type: 'text', text: prompt }],
+      parts: [
+        { type: 'text', text: prompt },
+        // Keep the original file references in history; the data URL used for
+        // the model is transient and would bloat the row.
+        ...imageAttachments.map((image) => ({
+          type: 'file',
+          mediaType: image.mediaType,
+          url: image.url,
+        })),
+      ],
       status: 'done',
     },
     // A retried/outbox send can carry an id the server already stored; keeping
@@ -514,7 +628,8 @@ export async function chatStreamHandler(c: Context) {
         // Gives the memory retriever the current question to score against.
         requestContext.set('memoryQuery', prompt);
 
-        const result = await agent.stream(prompt, {
+        const modelInput = buildModelInput(prompt, await imagePartsPromise);
+        const result = await agent.stream(modelInput as never, {
           memory: { thread: threadId, resource: resourceId },
           requestContext,
           maxSteps: limits.maxSteps,
@@ -562,7 +677,7 @@ export async function chatStreamHandler(c: Context) {
               injected.push({
                 role: 'system',
                 content:
-                  '<plan_hint>本轮请求包含可并行分支，请用 dispatch_parallel_plan 拆成 2-6 条互不依赖的泳道，不要串行挨个做。</plan_hint>',
+                  '<plan_hint>本轮请求包含可并行分支，请用 dispatch_parallel_plan 拆成 2-6 条泳道；互不依赖的并行跑，有先后顺序的用 dependsOn 填前置任务序号（从 1 开始），不要串行挨个做。</plan_hint>',
               });
             }
             return injected.length > 0 ? injected : undefined;

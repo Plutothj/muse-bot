@@ -2,6 +2,11 @@ services:
   app:
     build: .
     restart: unless-stopped
+    # All model/Amap/DeepSeek/cron settings come from the same .env the operator
+    # fills for the host. Explicit values below win over env_file where the
+    # container network or persistent paths differ from a dev machine.
+    env_file:
+      - .env
     environment:
       NODE_ENV: production
       PORT: 3000
@@ -10,7 +15,13 @@ services:
       AIO_SANDBOX_MCP_URL: http://sandbox:8080/mcp
       AIO_SANDBOX_URL: http://sandbox:8080
       AIO_SANDBOX_API_KEY: ${AIO_SANDBOX_API_KEY:?Set AIO_SANDBOX_API_KEY in .env}
+      AIO_SANDBOX_WORKSPACE: /home/gem/workspace
       BOT_API_TOKEN: ${BOT_API_TOKEN:-}
+      BOT_DOMAIN: ${BOT_DOMAIN:-localhost}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      MUSE_TIMEZONE: ${MUSE_TIMEZONE:-Asia/Shanghai}
+      # Test-only routes must never be reachable on the public domain.
+      MUSE_TEST_ENDPOINTS: '0'
       MINIO_ENDPOINT: http://minio:9000
       MINIO_BUCKET: ${MINIO_BUCKET:-muse}
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-museadmin}
@@ -20,9 +31,12 @@ services:
       # Optional public base (reverse proxy) if objects should bypass the API.
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      # Business DB and Mastra's knowledge store must stay separate; sharing them
+      # lets drizzle-kit collide with Mastra's own ~60 knowledge tables.
+      DATABASE_URL: file:/app/data/muse.db
       KNOWLEDGE_DB_URL: file:/app/data/knowledge.db
       KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-tencent-tokenhub/kinfra-text-embedding-4b}
-      EVENTS_DB_URL: file:/app/data/knowledge.db
+      MASTRA_DUCKDB_PATH: /app/data/mastra.duckdb
     depends_on:
       sandbox:
         condition: service_healthy
@@ -30,6 +44,10 @@ services:
         condition: service_healthy
     volumes:
       - app_data:/app/data
+    # Bound to loopback only: with the bundled Caddy this is unnecessary, but in
+    # nginx mode the host proxy reaches the app here. Never expose it publicly.
+    ports:
+      - "127.0.0.1:${APP_PORT:-13000}:3000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -84,6 +102,8 @@ services:
 
   caddy:
     image: caddy:2-alpine
+    # Opt-in: servers that already run nginx on :80/:443 use APP_PORT instead.
+    profiles: ["caddy"]
     restart: unless-stopped
     ports:
       - "80:80"

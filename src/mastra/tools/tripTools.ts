@@ -1,6 +1,8 @@
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
+import { withSubAgentContext } from '../../services/subAgentContext.js';
+
 /**
  * Delegates trip planning to `itineraryAgent`.
  *
@@ -77,9 +79,13 @@ export const planTrip = createTool({
         }
       ).getAgent('itineraryAgent');
 
-      // No memory on this agent: passing thread/resource logged a warning and
-      // added nothing, because the planner is stateless per request.
-      const result = await agent.generate(prompt);
+      // The planner's whole job is back-calculating departure times, so it
+      // needs the actual clock and city; without them "9 点前到" can only be
+      // answered from a guess. The step budget covers resolve → per-leg routes
+      // → alarm → feed, which exceeds the default 5.
+      const result = await agent.generate(withSubAgentContext(prompt), {
+        maxSteps: 12,
+      } as never);
 
       const summary = String(result.text ?? '').trim();
       if (!summary) {

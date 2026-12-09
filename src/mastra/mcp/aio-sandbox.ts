@@ -71,3 +71,28 @@ export async function getSupervisorSandboxTools(): Promise<AioSandboxTools> {
   }
   return picked as AioSandboxTools;
 }
+
+/**
+ * Tools the research lane must not have.
+ *
+ * Research is a read-only lane: shell, arbitrary code and file writes have no
+ * business in it, and a prompt-injected page must not be able to turn "summarize
+ * this article" into "write a script and run it". Browser navigation, clicks and
+ * form fills stay available because login-walled and dynamically rendered pages
+ * cannot be read without them.
+ */
+const RESEARCH_BLOCKED_TOOL_NAMES = new Set([
+  'sandbox_sandbox_execute_bash',
+  'sandbox_sandbox_execute_code',
+  'sandbox_sandbox_file_operations',
+  'sandbox_sandbox_str_replace_editor',
+  'sandbox_browser_gui_execute_action',
+]);
+
+export function filterResearchSandboxTools(tools: AioSandboxTools): AioSandboxTools {
+  const picked: Record<string, unknown> = {};
+  for (const [name, tool] of Object.entries(tools)) {
+    if (!RESEARCH_BLOCKED_TOOL_NAMES.has(name)) picked[name] = tool;
+  }
+  return picked as AioSandboxTools;
+}

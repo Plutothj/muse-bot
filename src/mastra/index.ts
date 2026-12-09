@@ -20,14 +20,11 @@ import {
   financeSubAgent,
   researchSubAgent,
 } from './agents/sub-agents.js';
-import { weatherAgent } from './agents/weather-agent.js';
-import { weatherWorkflow } from './workflows/weather-workflow.js';
 import { userAutomationWorkflow } from './workflows/user-automation-workflow.js';
 import { parallelPlanWorkflow } from './workflows/parallel-plan-workflow.js';
 
 export const mastra = new Mastra({
   workflows: {
-    weatherWorkflow,
     // User-automation runtime. Registered as a real workflow so its step
     // snapshots persist in LibSQLStore and an approval posted after a restart
     // can still resume the exact step that was waiting.
@@ -45,7 +42,6 @@ export const mastra = new Mastra({
     memoryExtractorAgent,
     // Trip/commute planner; see itinerary-agent.ts.
     itineraryAgent,
-    weatherAgent,
     // Specialist lanes used by dispatch_parallel_plan.
     researchSubAgent,
     builderSubAgent,

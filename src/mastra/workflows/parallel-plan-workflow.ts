@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { loadPlanState, savePlanState } from '../../storage/parallelPlans.js';
 import { pushToClients } from '../../services/serverPush.js';
 import { guardFor } from '../../services/loopGuard.js';
-import type { ParallelPlanState, PlanAgent } from '../../services/parallelPlan.js';
+import { withSubAgentContext } from '../../services/subAgentContext.js';
+import { LANE_MAX_STEPS, type ParallelPlanState, type PlanAgent } from '../../services/parallelPlan.js';
 
 /**
  * Multi-lane plan runtime.
@@ -119,15 +120,20 @@ const runLane = createStep({
       };
       const agent = mastra.getAgent(AGENT_IDS[inputData.assignedAgent]);
 
+      // Independent lanes only: a plan with `dependsOn` is routed to the legacy
+      // scheduler in `runPlan`, because `.foreach` has no dependency edges.
+      const lanePrompt = withSubAgentContext(inputData.prompt);
+
       // Same guard as a chat turn: an identical repeated call is blocked before
       // it executes, so a spinning lane cannot burn the whole budget.
       const guard = guardFor(`${inputData.planId}:${inputData.taskId}`);
-      if (guard.beforeToolCall(inputData.assignedAgent, inputData.prompt).blocked) {
+      if (guard.beforeToolCall(inputData.assignedAgent, lanePrompt).blocked) {
         throw new Error('重复调用被拦截');
       }
 
-      const result = await agent.generate(inputData.prompt, {
-        memory: { thread: inputData.threadId, resource: 'owner' },
+      const result = await agent.generate(lanePrompt, {
+        // Sub-agents have no Memory instance; thread/resource only warned.
+        maxSteps: LANE_MAX_STEPS[inputData.assignedAgent],
         // Wiring the engine's signal through is what makes cancel real: without
         // it the workflow reports `canceled` while the model keeps generating.
         abortSignal,

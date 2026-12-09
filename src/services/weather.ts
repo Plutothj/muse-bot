@@ -1,8 +1,8 @@
 /**
  * Weather helpers backed by Open-Meteo (no API key required).
  *
- * `weather-tool.ts` exposes this to the model; the proactive engine uses
- * `getRainOutlook()` directly for the "left home, rain coming" rule.
+ * The proactive engine uses `getRainOutlook()` directly for the "left home, rain
+ * coming" rule; chat weather comes from the Amap `local_weather` tool.
  */
 type GeocodeResult = { latitude: number; longitude: number; name: string };
 

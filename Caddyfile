@@ -1,6 +1,10 @@
 {$BOT_DOMAIN:localhost} {
-	encode zstd gzip
-	reverse_proxy app:3000
+	reverse_proxy app:3000 {
+		# SSE chat streams must not be buffered; without this the phone sees the
+		# answer in bursts only when Caddy's buffer flushes.
+		flush_interval -1
+		# WebSocket upgrade (/v1/ws) is handled by Caddy automatically.
+	}
 	log {
 		output stdout
 	}

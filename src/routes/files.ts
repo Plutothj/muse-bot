@@ -36,6 +36,18 @@ const INLINE_TYPES: Record<string, string> = {
   html: 'text/html; charset=utf-8',
   json: 'application/json; charset=utf-8',
   csv: 'text/csv; charset=utf-8',
+  // Images must be served with a real image MIME type: the chat pipeline uses
+  // the response header to decide whether an attachment can enter the model as
+  // an image part. `application/octet-stream` made every screenshot look like a
+  // generic file.
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  pdf: 'application/pdf',
 }
 
 type FileVersion = {

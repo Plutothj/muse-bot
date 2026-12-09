@@ -2,10 +2,11 @@ import { Agent } from '@mastra/core/agent';
 
 import { defaultModel, fastModel } from '../config.js';
 import { personalKnowledge, PERSONAL_SCOPE } from '../knowledge.js';
-import { getAioSandboxTools } from '../mcp/aio-sandbox.js';
+import { filterResearchSandboxTools, getAioSandboxTools } from '../mcp/aio-sandbox.js';
 import { webSearchTool } from '../tools/deepseek-search.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { locationTools } from '../tools/locationTools.js';
+import { calculatorTools } from '../tools/calculatorTool.js';
 import { publishArtifact, requestUserApproval } from '../tools/uiTools.js';
 
 /**
@@ -22,24 +23,30 @@ import { publishArtifact, requestUserApproval } from '../tools/uiTools.js';
  */
 
 const sandboxTools = await getAioSandboxTools();
+// Research is read-only: no shell, code execution or file writes. Browser
+// navigation/click/form tools stay, because login walls need them.
+const researchSandboxTools = filterResearchSandboxTools(sandboxTools);
 
 export const researchSubAgent = new Agent({
   id: 'research-sub-agent',
   name: 'Research Sub Agent',
   description: '网页检索、比价、行程与资料汇总',
   instructions: `你是 Muse 的研究子智能体。
-职责：用网页搜索、本地生活数据与云端浏览器完成资料检索、比价、行程核对与事实汇总。
+职责：用网页搜索、本地生活数据、个人知识库与云端浏览器完成资料检索、比价、行程核对与事实汇总。
 要求：
 - 优先用 web_search 与 location tools 做轻量检索；只有需要登录、点击或动态渲染的页面才启动云端浏览器。
-- 只做只读研究，绝不发送消息、下单或修改用户数据。
+- 用户自己的资料在个人知识库中，涉及用户上传的文档、笔记、既往记录时用 knowledge_search / knowledge_read 联合检索，不要只查外网。
+- 只做只读研究，绝不发送消息、下单或修改用户数据；不要写文件、执行 shell 或运行代码。
 - 结论先行，给出 3-6 条要点，并标注关键来源。
 - 与任务无关的隐私数据不要采集。`,
   model: defaultModel,
   tools: {
-    ...sandboxTools,
+    ...researchSandboxTools,
     web_search: webSearchTool,
     ...locationTools,
   },
+  knowledge: personalKnowledge,
+  scopes: [PERSONAL_SCOPE],
 });
 
 export const builderSubAgent = new Agent({
@@ -64,13 +71,14 @@ export const financeSubAgent = new Agent({
 职责：整理账单与订阅、做开支分类、发现重复扣费。
 可用能力：
 - 用户上传的账单/对账单在个人知识库中，用 knowledge_search 检索、knowledge_read 读取全文。
+- 所有金额汇总、分类占比、环比/同比必须调用 calculate，把明细写成算式一次算清（如 12.9+8.8+45）；禁止心算。百分比写成 (部分/总额)*100。
 - 需要生成开支表或预算看板时调用 publish_artifact 交付。
 要求：
 - 只用低成本快速模型完成分类与摘要，不做投资建议。
 - 金额必须带币种；不确定的数据标注“待核实”，不要编造。
 - 涉及对外付款一律拒绝，并提示需要人工审批。`,
   model: fastModel,
-  tools: { publish_artifact: publishArtifact },
+  tools: { ...calculatorTools, publish_artifact: publishArtifact },
   knowledge: personalKnowledge,
   scopes: [PERSONAL_SCOPE],
 });
@@ -87,7 +95,7 @@ export const androidSubAgent = new Agent({
 - 无障碍操作要一步步执行并确认界面变化，不要连续盲点。
 - 遇到支付、密码、验证码界面立刻停下并请用户接管。
 - 紧急号码被拒绝是预期行为，请用户手动操作，不要重试。`,
-  model: fastModel,
+  model: defaultModel,
   tools: { ...deviceTools, request_user_approval: requestUserApproval },
 });
 

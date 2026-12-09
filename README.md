@@ -74,17 +74,54 @@ files need conversion to text first.
 
 ## 7x24 service
 
-On the VPS, fill `.env` (`BOT_DOMAIN`, `TENCENT_TOKENHUB_API_KEY`, `AIO_SANDBOX_API_KEY`,
-optionally `BOT_API_TOKEN`) and run:
+On the VPS (Docker Engine + compose plugin installed), point an A/AAAA record at the
+server. `deploy.sh` supports two reverse-proxy modes; without `--proxy` it auto-detects
+nginx, otherwise it defaults to the bundled Caddy.
+
+### A. Existing nginx already owns :80/:443
 
 ```bash
-docker compose up -d --build
+./deploy.sh --domain api.example.com --proxy nginx
 ```
 
-Compose starts the production app, AIO Sandbox and Caddy (TLS + reverse proxy) with
-`restart: unless-stopped` and health checks. Runtime state lives in the `app_data`,
-`sandbox_data`, `caddy_data` and `caddy_config` volumes. If `BOT_API_TOKEN` is set, call the
-API with `Authorization: Bearer <token>` (file links also accept `?token=`).
+The app container is published on `127.0.0.1:${APP_PORT:-13000}` only, so it cannot
+conflict with nginx. The script generates `deploy/nginx-muse.conf`; install it and issue
+the certificate:
+
+```bash
+sudo cp deploy/nginx-muse.conf /etc/nginx/conf.d/muse.conf
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d api.example.com      # apt install certbot python3-certbot-nginx
+```
+
+The generated block disables response/request buffering for SSE and forwards
+`Upgrade`/`Connection` for `/v1/ws`. If nginx itself runs in Docker, change the upstream
+from `127.0.0.1` to the host gateway and attach a shared network.
+
+### B. Bundled Caddy (only when :80/:443 are free)
+
+```bash
+./deploy.sh --domain api.example.com --proxy caddy
+```
+
+Caddy obtains/renews TLS automatically, proxies WebSockets and disables SSE buffering
+(`flush_interval -1`). The compose `caddy` service is behind a profile, so a plain
+`docker compose up -d` will not start it; use `docker compose --profile caddy up -d` or
+this script.
+
+### Common behaviour
+
+- creates `.env` from `.env.example` on first run and stops so you can fill
+  `TENCENT_TOKENHUB_API_KEY`;
+- generates `BOT_API_TOKEN`, `AIO_SANDBOX_API_KEY` and a MinIO root password when they are
+  empty/placeholders, and stores them in `.env` (chmod 600);
+- builds and starts app + AIO Sandbox + MinIO, waits for `/health`, then checks the public
+  URL (nginx mode will warn until the block/certificate is installed);
+- keeps SQLite state in the `app_data` volume, with `./deploy.sh --backup` for a
+  stop-consistent snapshot and `./deploy.sh --logs` / `--down` for operations.
+
+If `BOT_API_TOKEN` is set, call the API with `Authorization: Bearer <token>` (file links
+also accept `?token=`) and enter the same token in Muse → 设置 → 系统与诊断 → 服务器.
 
 ## Endpoints
 

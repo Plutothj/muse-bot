@@ -322,7 +322,7 @@ export const planStepAgent = z.enum(['research', 'builder', 'finance', 'android'
 export const dispatchParallelPlan = createTool({
   id: 'dispatch_parallel_plan',
   description:
-    'Split a multi-part request into parallel lanes handled by specialized sub-agents (research / builder / finance / android) and stream a live plan card.',
+    'Split a multi-part request into lanes handled by specialized sub-agents (research / builder / finance / android) and stream a live plan card. Independent lanes run in parallel; lanes with dependsOn wait and receive the upstream result as input.',
   inputSchema: z.object({
     goalSummary: z.string().describe('The overall objective in one sentence'),
     tasks: z
@@ -331,7 +331,13 @@ export const dispatchParallelPlan = createTool({
           title: z.string(),
           assignedAgent: planStepAgent,
           prompt: z.string().describe('Self-contained instruction for that sub-agent'),
-          dependsOn: z.array(z.string()).optional(),
+          dependsOn: z
+            .array(z.number().int().min(1))
+            .max(5)
+            .optional()
+            .describe(
+              '1-based indexes of *earlier* tasks in this same array that must finish first (e.g. [1] for the second task depending on the first). The upstream task output is injected into this prompt. Omit for independent lanes.',
+            ),
         }),
       )
       .min(1)
