@@ -3,12 +3,16 @@
 # Configure Docker Hub registry mirrors on a Linux host.
 #
 # Run as root:
-#   sudo ./scripts/setup-docker-mirror.sh
-#   sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run
-#   sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com
+#   sudo ./scripts/setup-docker-mirror.sh --replace
+#   sudo ./scripts/setup-docker-mirror.sh --replace https://docker.m.daocloud.io https://docker.1ms.run
 #
 # This edits /etc/docker/daemon.json (backing it up first) and restarts Docker.
-# Restarting Docker briefly restarts containers that have a restart policy.
+# Restarting Docker restarts containers that have a restart policy and can break
+# unrelated projects on the same host. Prefer `./deploy.sh --cn`, which uses
+# fully-qualified image names and does not touch the Docker daemon at all.
+#
+# A change requires --replace on purpose: silently swapping a working mirror for
+# a broken one makes every Docker Hub pull on the host fail.
 #
 # Mirrors only affect Docker Hub (`docker.io`). GHCR images such as
 # ghcr.io/agent-infra/sandbox are not covered; if that pull fails, set
@@ -17,11 +21,27 @@
 set -Eeuo pipefail
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  echo "Run as root: sudo $0 [mirror-url ...]" >&2
+  echo "Run as root: sudo $0 --replace [mirror-url ...]" >&2
   exit 1
 fi
 
-MIRRORS=("$@")
+REPLACE=0
+MIRRORS=()
+for arg in "$@"; do
+  case "$arg" in
+    --replace) REPLACE=1 ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+    *) MIRRORS+=("$arg") ;;
+  esac
+done
+
 if [[ ${#MIRRORS[@]} -eq 0 ]]; then
   # DaoCloud public mirror; swap for one your network can reach.
   MIRRORS=("https://docker.m.daocloud.io")
@@ -33,6 +53,13 @@ for mirror in "${MIRRORS[@]}"; do
     exit 1
   fi
 done
+
+if [[ -f /etc/docker/daemon.json && $REPLACE -ne 1 ]]; then
+  echo "/etc/docker/daemon.json already exists." >&2
+  echo "This script changes Docker globally for every project on this host." >&2
+  echo "Re-run with --replace to continue (a backup is made first)." >&2
+  exit 2
+fi
 
 mkdir -p /etc/docker
 STAMP="$(date +%Y%m%d-%H%M%S)"

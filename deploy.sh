@@ -390,7 +390,7 @@ log "Pulling runtime images: ${PULL_SERVICES[*]}"
 if ! compose pull "${PULL_SERVICES[@]}"; then
   warn "Image pull failed. For a restricted network:"
   warn "  rerun with --cn to use fully-qualified DaoCloud/npmmirror images, or"
-  warn "  sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run"
+  warn "  sudo ./scripts/setup-docker-mirror.sh --replace https://docker.m.daocloud.io https://docker.1ms.run"
   warn "  or set NODE_IMAGE/MINIO_IMAGE/SANDBOX_IMAGE/CADDY_IMAGE in .env"
   exit 1
 fi
@@ -399,7 +399,7 @@ log "Starting stack: compose ${UP_ARGS[*]}"
 if ! compose "${UP_ARGS[@]}"; then
   warn "Build or start failed. Check:"
   warn "  CN images:       ./deploy.sh ... --cn (NODE/MINIO/SANDBOX/CADDY mirrors)"
-  warn "  Docker Hub:      sudo ./scripts/setup-docker-mirror.sh <mirror-url>"
+  warn "  Docker Hub:      sudo ./scripts/setup-docker-mirror.sh --replace <mirror-url> (global!)"
   warn "  pnpm registry:   NPM_REGISTRY=https://registry.npmmirror.com in .env"
   warn "  GHCR sandbox:    SANDBOX_IMAGE=<reachable-ghcr-mirror>/agent-infra/sandbox:latest"
   exit 1

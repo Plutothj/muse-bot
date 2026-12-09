@@ -144,9 +144,13 @@ Alternatively configure Docker Hub mirrors once (edits `/etc/docker/daemon.json`
 up and restarts Docker):
 
 ```bash
-sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run
+sudo ./scripts/setup-docker-mirror.sh --replace https://docker.m.daocloud.io https://docker.1ms.run
 docker info | grep -A5 "Registry Mirrors"
 ```
+
+This script changes Docker **globally** for every project on the host and restarts Docker; it
+refuses to overwrite an existing `daemon.json` without `--replace`. On a shared server prefer
+`--cn` above, which never touches the daemon.
 
 Tencent Cloud CVM can also use `https://mirror.ccs.tencentyun.com` when that hostname
 resolves inside the VPC. If a mirror returns 403 or fails DNS, remove it — a broken first
