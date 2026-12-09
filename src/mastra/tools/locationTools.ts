@@ -9,6 +9,7 @@ import {
   geocodeAddress,
   reverseGeocode,
   searchNearby,
+  toGcj02,
 } from '../../services/amap.js';
 import { getLiveSnapshot } from '../../services/liveContext.js';
 import { inferPlaceTag } from '../../services/placeTag.js';
@@ -35,13 +36,42 @@ function resolveOrigin(input?: { lat?: number; lng?: number }): { lat: number; l
   return null;
 }
 
+/**
+ * Explains *why* the snapshot has no coordinate instead of blaming a permission
+ * the user already granted. `locationPrecision: 'city'` keeps the resolved city
+ * and deliberately drops lat/lng, which used to be reported as "未授权定位" and
+ * sent the model chasing a permission that was never the problem.
+ */
+function missingOriginNote(tool: 'resolve' | 'nearby' | 'route'): string {
+  const city = getLiveSnapshot()?.location?.city;
+  if (city) {
+    const prefix = `快照只有城市级位置（${city}），App 的位置精度是「仅城市」，没有上报经纬度。`;
+    return tool === 'resolve'
+      ? `${prefix}需要街道级位置时，先调用 device.get_precise_location 取当前坐标，再带 lat/lng 重试；也可以请用户在「感知设置」里把位置精度切到「精确」。`
+      : `${prefix}先调用 device.get_precise_location 取得坐标后再重试。`;
+  }
+  return tool === 'resolve'
+    ? '没有可用坐标：手机未授权定位。请先调用 device.get_precise_location，或询问用户所在位置。'
+    : '没有可用坐标：手机未授权定位。先调用 device.get_precise_location 取得坐标后再重试。';
+}
+
 export const resolveLocation = createTool({
   id: 'resolve_location',
   description:
     'Turn the current device coordinates into a human address: city, district, street and the nearest named place. Use this whenever the user asks "where am I" or context about their surroundings is needed.',
   inputSchema: z.object({
-    lat: z.number().optional().describe('Latitude in GCJ-02; omit to use the device snapshot'),
-    lng: z.number().optional().describe('Longitude in GCJ-02; omit to use the device snapshot'),
+    lat: z
+      .number()
+      .optional()
+      .describe(
+        'Latitude in WGS-84 (the phone’s native coordinate); omit to use the device snapshot. Converted to GCJ-02 before querying Amap.',
+      ),
+    lng: z
+      .number()
+      .optional()
+      .describe(
+        'Longitude in WGS-84 (the phone’s native coordinate); omit to use the device snapshot. Converted to GCJ-02 before querying Amap.',
+      ),
   }),
   outputSchema: z.object({
     found: z.boolean(),
@@ -59,17 +89,18 @@ export const resolveLocation = createTool({
     }
 
     const origin = resolveOrigin(input);
-    if (!origin) {
-      return { found: false, note: '没有可用坐标：手机未授权定位，请询问用户所在位置。' };
-    }
+    if (!origin) return { found: false, note: missingOriginNote('resolve') };
+
+    // Android reports WGS-84; Amap expects GCJ-02. Skipping this lands the
+    // address 300–600m away in mainland China.
+    const coord = toGcj02(origin.lat, origin.lng);
 
     try {
-      const place = await reverseGeocode({ lat: origin.lat, lng: origin.lng });
+      const place = await reverseGeocode(coord);
       if (!place) return { found: false, note: '高德未返回该坐标的地址' };
 
       const tag = await inferPlaceTag({
-        lat: origin.lat,
-        lng: origin.lng,
+        ...coord,
         poiType: place.poiType,
         poiName: place.poiName,
       });
@@ -126,12 +157,14 @@ export const searchNearbyPlaces = createTool({
     }
 
     const origin = resolveOrigin();
-    if (!origin) return { results: [], note: '没有可用坐标：手机未授权定位' };
+    if (!origin) return { results: [], note: missingOriginNote('nearby') };
+
+    const coord = toGcj02(origin.lat, origin.lng);
 
     try {
       const places = await searchNearby({
-        lat: origin.lat,
-        lng: origin.lng,
+        lat: coord.lat,
+        lng: coord.lng,
         keywords: input.keywords,
         types: input.category ? AMAP_TYPES[input.category] : undefined,
         radius: input.radiusMeters,
@@ -178,14 +211,16 @@ export const routeEstimate = createTool({
     }
 
     const origin = resolveOrigin();
-    if (!origin) return { found: false, note: '没有可用坐标：手机未授权定位' };
+    if (!origin) return { found: false, note: missingOriginNote('route') };
+
+    const coord = toGcj02(origin.lat, origin.lng);
 
     try {
       const target = await geocodeAddress(input.destination);
       if (!target) return { found: false, note: `找不到「${input.destination}」这个地点` };
 
       const route = await estimateRoute({
-        from: origin,
+        from: coord,
         to: { lat: target.lat, lng: target.lng },
         mode: input.mode,
       });
