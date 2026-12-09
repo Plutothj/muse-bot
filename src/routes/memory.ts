@@ -22,6 +22,7 @@ import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetrieve
 import {
   buildProfileSummary,
   clearWorkingMemoryBlock,
+  forgetProfileField,
   PROFILE_FIELDS,
   syncWorkingMemoryField,
 } from '../services/userProfile.js';
@@ -38,7 +39,7 @@ const CATEGORIES: MemoryFactCategory[] = [
 
 function presentFact<T extends { factKey: string; category: string; content: string }>(fact: T) {
   const label = humanizeFactKey(fact.factKey, fact.category);
-  const displayContent = formatFactContent(fact.content, label) || fact.content.trim();
+  const displayContent = formatFactContent(fact.content, label, fact.factKey) || fact.content.trim();
   return { ...fact, label, displayContent };
 }
 
@@ -111,7 +112,7 @@ memory.delete('/facts/:id', async (c) => {
   const removed = await forgetFactById(c.req.param('id'));
   if (!removed) return c.json({ error: 'fact not found' }, 404);
   if (existing) {
-    await syncWorkingMemoryField(existing.factKey, null);
+    await forgetProfileField(existing.factKey);
   }
   void rebuildMemoryMirrors().catch(() => undefined);
   return c.body(null, 204);
@@ -291,13 +292,7 @@ memory.delete('/profile/:key', async (c) => {
   const field = PROFILE_FIELDS.find((item) => item.key === key);
   if (!field) return c.json({ error: 'unknown profile field' }, 400);
 
-  const facts = await listFacts();
-  for (const fact of facts) {
-    if (fact.factKey === key) {
-      await forgetFactById(fact.id);
-    }
-  }
-  await syncWorkingMemoryField(key, null);
+  await forgetProfileField(key);
   void rebuildMemoryMirrors().catch(() => undefined);
   return c.body(null, 204);
 });
@@ -305,6 +300,8 @@ memory.delete('/profile/:key', async (c) => {
 memory.post('/reset', async (c) => {
   await resetMemory();
   await clearWorkingMemoryBlock();
+  // Only evidence collected after reset may establish an exercise habit again.
+  await forgetProfileField('exercise_habit');
   await rebuildMemoryMirrors();
   return c.json({ ok: true });
 });

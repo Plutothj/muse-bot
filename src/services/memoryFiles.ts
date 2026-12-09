@@ -94,7 +94,20 @@ export function humanizeFactKey(factKey: string, category?: string): string {
 }
 
 /** Strips raw Markdown syntax and duplicate `标签：` prefixes from fact content. */
-export function formatFactContent(content: string, label?: string): string {
+export function formatFactContent(content: string, label?: string, factKey?: string): string {
+  if (factKey?.startsWith('place:')) {
+    try {
+      const place = JSON.parse(content) as Record<string, unknown>;
+      const text = (key: string) => typeof place[key] === 'string' ? place[key].trim() : '';
+      const title = text('label') || text('name');
+      const address = text('address') || text('formattedAddress');
+      if (title || address) return [...new Set([title, address].filter(Boolean))].join(' · ');
+      if (typeof place.lat === 'number' && typeof place.lng === 'number') {
+        return `纬度 ${place.lat.toFixed(4)}，经度 ${place.lng.toFixed(4)}`;
+      }
+      return '已保存地点';
+    } catch { /* Legacy prose is still a valid place description. */ }
+  }
   let cleaned = (content ?? '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/^[-*•]\s*/, '')
@@ -121,7 +134,7 @@ function renderFacts(facts: MemoryFact[]): string {
     for (const fact of group) {
       renderedIds.add(fact.id);
       const label = humanizeFactKey(fact.factKey, fact.category);
-      const body = formatFactContent(fact.content, label) || fact.content.trim();
+      const body = formatFactContent(fact.content, label, fact.factKey) || fact.content.trim();
       const tags: string[] = [];
       if (fact.visibility === 'private') tags.push('私密');
       if (fact.confidence >= 0.85) tags.push('已确认');
@@ -137,7 +150,7 @@ function renderFacts(facts: MemoryFact[]): string {
     lines.push('## 其他记忆', '');
     for (const fact of others) {
       const label = humanizeFactKey(fact.factKey, fact.category);
-      const body = formatFactContent(fact.content, label) || fact.content.trim();
+      const body = formatFactContent(fact.content, label, fact.factKey) || fact.content.trim();
       lines.push(`- **${label}**：${body}`);
     }
     lines.push('');

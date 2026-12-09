@@ -170,8 +170,8 @@ workflows.post('/workflows/:id/run', async (c) => {
   // Long automations stream their progress over the WS channel; the HTTP call
   // returns as soon as the run is accepted. The run id lets the client poll
   // /workflows/:id/runs for the real outcome.
-  const runId = `run-${Date.now()}`;
-  void runWorkflow({ workflowId: workflow.id, reason: 'manual' }).catch((error) =>
+  const runId = `run-${randomUUID()}`;
+  void runWorkflow({ workflowId: workflow.id, reason: 'manual', runId }).catch((error) =>
     console.warn(`[workflows] manual run failed: ${workflow.id}`, error),
   );
   return c.json({ accepted: true, workflowId: workflow.id, runId });

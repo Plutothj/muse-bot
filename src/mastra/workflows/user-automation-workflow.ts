@@ -59,7 +59,7 @@ const runOneStep = createStep({
   inputSchema: loopStateSchema,
   outputSchema: loopStateSchema,
   resumeSchema: stepApprovalSchema,
-  execute: async ({ inputData, resumeData, suspend }) => {
+  execute: async ({ inputData, resumeData, suspend, abortSignal }) => {
     const workflow = await getWorkflow(inputData.workflowId);
     if (!workflow) throw new Error('自动化不存在或已删除');
 
@@ -154,7 +154,7 @@ const runOneStep = createStep({
       ]
         .filter(Boolean)
         .join('\n') + approvalNote,
-      { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' }, maxSteps: 16 } as never,
+      { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' }, maxSteps: 16, abortSignal } as never,
     );
 
     const text = String(result.text ?? '').trim();

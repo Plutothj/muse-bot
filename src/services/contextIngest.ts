@@ -87,5 +87,11 @@ export async function ingestContextEvents(events: ContextEventEnvelope[]): Promi
     }
   }
 
+  if (events.some((event) => event?.type === 'activity.ended')) {
+    void import('./contextProfileLearning.js')
+      .then(({ learnProfileFromActivity }) => learnProfileFromActivity())
+      .catch((error) => console.warn('[contextIngest] profile learning failed', error));
+  }
+
   return { accepted, deduped, deliveries };
 }

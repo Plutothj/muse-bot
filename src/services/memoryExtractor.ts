@@ -5,6 +5,8 @@ import { fastModel } from '../mastra/config.js';
 import { memoryFacts } from '../db/schema.js';
 import { db } from '../db/index.js';
 import { eq } from 'drizzle-orm';
+import { forgetProfileField, PROFILE_FIELDS, startProfileSourceTask, syncWorkingMemoryField } from './userProfile.js';
+import { listFacts } from '../storage/memory.js';
 
 /**
  * Asynchronous fact extraction.
@@ -16,17 +18,11 @@ import { eq } from 'drizzle-orm';
  * Model output is treated as untrusted: secrets are filtered by regex before
  * anything is written, and only whitelisted categories/keys are stored.
  *
- * ## What this does NOT extract
- *
- * The user profile (name, height, weight, habits…) belongs to Mastra
- * `WorkingMemory`, which `museAgent` updates itself through its built-in tool.
- * Re-extracting those fields here created a second, quietly diverging copy of
- * the profile — the model then saw two descriptions of the same person. This
- * pass is limited to what WorkingMemory cannot represent: dated episodes and
- * free-form facts that need confidence/supersession and the user-editable
- * Markdown mirrors.
+ * Profile fields are extracted into the same Mastra WorkingMemory that the
+ * main agent uses. They are not duplicated into memory_facts. Explicit console
+ * edits remain confidence-1 facts and cannot be replaced by model inference.
  */
-const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最新一轮发言，抽取两类内容。
+const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最新一轮发言，抽取长期事实与情景记忆。
 
 一、episode（值得记住的"发生了什么"）
 - 例如：「和房东谈妥了续租到明年 6 月」「医生建议两周后复查」。
@@ -34,10 +30,11 @@ const EXTRACTION_PROMPT = `你是 Muse 的记忆抽取器。阅读用户的最�
 - importance 1-5：3=一般，4=重要，5=会影响后续决策。
 
 二、facts（用户自己会管理的长期条目）
-- 只抽不适合放进结构化画像、但需要长期保留的偏好或约定。
-- 例如：常喝的咖啡口味、固定航司、某人的联系方式偏好。
-- **不要**抽姓名、性别、年龄、身高、体重、作息、职业、通勤方式、常住城市——
-  这些由系统内置的用户画像负责，重复抽取会造成两份互相矛盾的记录。
+- 包括明确自述的个人画像与其他长期偏好（咖啡口味、固定航司、联系方式偏好）。
+- 画像只能使用这些稳定键：display_name、gender、age_range、height_cm、weight_kg、wake_time、sleep_time、exercise_habit、diet_preference、occupation、commute_mode、work_location、home_city。
+- 起床与就寝分别保存为 wake_time 与 sleep_time，content 只填各自时间，禁止合并成 schedule。
+- 姓名、性别、年龄、身高、体重只根据用户亲口自述，绝不从语气或行为推测；其他画像也不补猜测。
+- 不要把 Muse 回复中的假设或建议当作用户事实。
 
 规则：
 1. 不抽临时状态（今天心情、此刻电量、一次性的天气），也不抽系统提示内容。
@@ -91,9 +88,13 @@ export async function extractMemory(input: {
   threadId?: string;
 }): Promise<{ written: number; forgotten: number } | null> {
   const userText = input.userText?.trim();
-  if (!userText || userText.length < 4) return null;
-  // Cheap pre-filter: nothing worth extracting in a one-word ack.
-  if (userText.length < 8 && !/(记住|以后|别再|忘掉)/.test(userText)) return null;
+  const sourceTask = startProfileSourceTask();
+  const extractionStartedAt = sourceTask.startedAt;
+  if (!userText) return null;
+  // Brief explicit self-reports ("我叫小王", "7点起") still carry profile data.
+  const profileSignal = /(我叫|叫我|我姓|我住|我是|起床|就寝|睡|通勤|身高|体重|[0-9一二三四五六七八九十]+点起)/.test(userText);
+  if (userText.length < 4 && !profileSignal) return null;
+  if (userText.length < 8 && !/(记住|以后|别再|忘掉)/.test(userText) && !profileSignal) return null;
 
   const agent = await getExtractor();
   if (!agent) return null;
@@ -117,16 +118,32 @@ export async function extractMemory(input: {
     const parsed = memoryExtractionSchema.parse(raw);
     const safe = sanitizeExtraction(parsed);
 
+    const profileKeys = new Set(PROFILE_FIELDS.map((field) => field.key));
+    const [existing, deleted] = await Promise.all([listFacts(), listFacts({ status: 'deleted' })]);
+    let profileWritten = 0;
+    for (const fact of safe.facts.filter((item) => profileKeys.has(item.factKey))) {
+      // Only explicit statements update a profile; low-confidence guesses stay
+      // out of it, especially identity and health measurements.
+      if (fact.confidence < 0.8) continue;
+      if (deleted.some((item) => item.factKey === fact.factKey && Date.parse(item.updatedAt) > extractionStartedAt)) continue;
+      const confirmed = existing.find((item) => item.factKey === fact.factKey && item.confidence >= 1);
+      if (confirmed && confirmed.content !== fact.content) continue;
+      await syncWorkingMemoryField(fact.factKey, fact.content, { sourceTask });
+      profileWritten += 1;
+    }
+    for (const request of safe.forget.filter((item) => profileKeys.has(item.factKey))) {
+      await forgetProfileField(request.factKey);
+    }
     const outcome = await applyExtraction({
-      facts: safe.facts,
-      forget: safe.forget,
+      facts: safe.facts.filter((item) => !profileKeys.has(item.factKey)),
+      forget: safe.forget.filter((item) => !profileKeys.has(item.factKey)),
       episode: safe.episode,
       threadId: input.threadId,
     });
     console.log(
       `[memory] extracted ${outcome.written} facts, forgot ${outcome.forgotten}${outcome.episode ? ', 1 episode' : ''}`,
     );
-    return { written: outcome.written, forgotten: outcome.forgotten };
+    return { written: outcome.written + profileWritten, forgotten: outcome.forgotten };
   } catch (error) {
     // Extraction is best-effort: never let it break a chat turn.
     console.warn('[memory] extraction failed', error);

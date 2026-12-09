@@ -64,6 +64,7 @@ export const TIER_LIMITS: Record<RunTier, { maxSteps: number; timeoutMs: number;
 };
 
 const activeRuns = new Map<string, ActiveRun>();
+const runTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 export function registerRun(input: {
   runId?: string;
@@ -83,7 +84,8 @@ export function registerRun(input: {
     controller.abort(new Error('RUN_TIMEOUT'));
   }, timeoutMs);
   timer.unref?.();
-  controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  runTimers.set(runId, timer);
+  controller.signal.addEventListener('abort', () => { clearTimeout(timer); runTimers.delete(runId); }, { once: true });
 
   const entry: ActiveRun = {
     runId,
@@ -113,6 +115,8 @@ export function abortRun(runId: string, reason = 'USER_ABORTED'): boolean {
 }
 
 export function finishRun(runId: string): void {
+  clearTimeout(runTimers.get(runId));
+  runTimers.delete(runId);
   activeRuns.delete(runId);
 }
 

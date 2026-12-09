@@ -1,5 +1,6 @@
-import { listFacts } from '../storage/memory.js';
+import { deleteFact, listFacts, upsertFact } from '../storage/memory.js';
 import type { MemoryFact } from '../types/memory.js';
+import { cleanProfileValue, PROFILE_TEMPLATE_LABELS, readProfileValue, writeProfileValue } from './profileMarkdown.js';
 
 /**
  * Profile completeness and conversation prompts.
@@ -161,33 +162,6 @@ export type ProfileSummary = {
   settled: boolean;
 };
 
-function asText(fact: MemoryFact): string {
-  return fact.content.replace(/^[^：:]{1,12}[：:]\s*/, '').trim();
-}
-
-/**
- * Maps a PROFILE_FIELDS key to the label the WorkingMemory template uses.
- *
- * WorkingMemory stores one Markdown block, so the profile card is built by
- * scanning the block's `- **label**: value` lines rather than querying rows.
- * The labels here must match `muse-agent.ts`'s template exactly.
- */
-const TEMPLATE_LABELS: Record<string, string> = {
-  display_name: '称呼',
-  gender: '性别',
-  age_range: '年龄段',
-  height_cm: '身高(cm)',
-  weight_kg: '体重(kg)',
-  wake_time: '作息',
-  sleep_time: '作息',
-  exercise_habit: '运动习惯',
-  diet_preference: '饮食偏好与忌口',
-  occupation: '职业',
-  commute_mode: '通勤方式',
-  work_location: '常去地点',
-  home_city: '常住城市',
-};
-
 /**
  * Reads the working-memory block from Mastra.
  *
@@ -209,86 +183,82 @@ async function readWorkingMemoryBlock(): Promise<string | null> {
   }
 }
 
-const PLACEHOLDER_VALUES = new Set([
-  '',
-  '-',
-  '—',
-  '无',
-  '暂无',
-  '未知',
-  '未填写',
-  '（未填写）',
-  '起床 / 就寝',
-  '起床/就寝',
-]);
-
-/** Pulls `- **label**: value` out of the working-memory Markdown block. */
-function valueFromBlock(block: string | null, label: string): string | null {
-  if (!block) return null;
-  // Tolerates `- **称呼**: 小王` and `- **称呼**：小王` (both colon widths),
-  // and properly escapes regex metacharacters like parentheses in `身高(cm)`.
-  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`\\*\\*${escaped}\\*\\*\\s*[:：]\\s*(.+)`);
-  const match = block.match(pattern);
-  const value = match?.[1]?.trim();
-  if (!value || PLACEHOLDER_VALUES.has(value)) return null;
-  return value;
-}
-
 /**
  * Updates or clears one field inside Mastra's WorkingMemory block so edits and
  * deletions made in `/settings/memory` stay in sync with what `museAgent` sees.
  */
-export async function syncWorkingMemoryField(key: string, value: string | null): Promise<void> {
-  const label = TEMPLATE_LABELS[key];
-  if (!label) return;
-  try {
-    const { mastra } = await import('../mastra/index.js');
-    const agent = mastra.getAgent('museAgent');
-    const agentMemory = await agent.getMemory();
-    if (!agentMemory) return;
+let profileWriteQueue: Promise<void> = Promise.resolve();
+let profileMutationRevision = 0;
+let profileResetRevision = 0;
+const fieldDeletionRevisions = new Map<string, number>();
 
-    const existing =
-      (await agentMemory.getWorkingMemory({ threadId: 'main', resourceId: 'owner' })) ?? '';
-    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const lineRe = new RegExp(`^(-\\s*\\*\\*${escaped}\\*\\*\\s*[:：]).*$`, 'm');
-    const cleaned = value?.trim() ?? '';
+export type ProfileSourceTask = { startedAt: number; revision: number };
 
-    let next: string;
-    if (lineRe.test(existing)) {
-      next = existing.replace(lineRe, cleaned ? `$1 ${cleaned}` : `$1`);
-    } else if (cleaned) {
-      const prefix = existing.trim() ? `${existing.trimEnd()}\n` : '# 用户画像\n';
-      next = `${prefix}- **${label}**: ${cleaned}\n`;
-    } else {
-      return;
+/** Capture before awaiting evidence/model output, so later deletions win. */
+export function startProfileSourceTask(): ProfileSourceTask {
+  return { startedAt: Date.now(), revision: profileMutationRevision };
+}
+
+export async function syncWorkingMemoryField(
+  key: string,
+  value: string | null,
+  options: { onlyIfMissing?: boolean; sourceTask?: ProfileSourceTask } = {},
+): Promise<void> {
+  if (!PROFILE_TEMPLATE_LABELS[key]) return;
+  // Concurrent extraction, console edits and event batches must not lose each
+  // other's fields through parallel read/modify/write of the Markdown block.
+  const task = profileWriteQueue.then(async () => {
+    const source = options.sourceTask;
+    const invalidated = () => source && (
+      source.revision < profileResetRevision ||
+      source.revision < (fieldDeletionRevisions.get(key) ?? 0)
+    );
+    if (invalidated()) return;
+    if (source) {
+      const deleted = await listFacts({ status: 'deleted' });
+      if (deleted.some((fact) => fact.factKey === key && Date.parse(fact.updatedAt) > source.startedAt)) return;
     }
+    const { mastra } = await import('../mastra/index.js');
+    const agentMemory = await mastra.getAgent('museAgent').getMemory();
+    if (!agentMemory) throw new Error('WorkingMemory is unavailable');
+    const existing = (await agentMemory.getWorkingMemory({ threadId: 'main', resourceId: 'owner' })) ?? '# 用户画像\n';
+    if (invalidated()) return;
+    if (options.onlyIfMissing && readProfileValue(existing, key)) return;
+    const next = writeProfileValue(existing, key, value);
+    await agentMemory.updateWorkingMemory({ threadId: 'main', resourceId: 'owner', workingMemory: next });
+  });
+  profileWriteQueue = task.catch(() => undefined);
+  return task;
+}
 
-    await agentMemory.updateWorkingMemory({
-      threadId: 'main',
-      resourceId: 'owner',
-      workingMemory: next,
-    });
-  } catch (error) {
-    console.warn('[profile] working memory sync failed', error);
+/** Preserve a deletion timestamp, without exposing an empty active fact. */
+export async function forgetProfileField(key: string): Promise<void> {
+  const field = PROFILE_FIELDS.find((item) => item.key === key);
+  if (!field) return;
+  fieldDeletionRevisions.set(key, ++profileMutationRevision);
+  await upsertFact({
+    factKey: key, category: field.category, content: '', confidence: 1,
+    visibility: 'private', sourceRef: 'user-forget',
+  });
+  // upsertFact's equal-content branch can return a newly minted, unpersisted
+  // id. Delete the actual stored empty row, including a retried forget.
+  for (const fact of await listFacts()) {
+    if (fact.factKey === key && !fact.content.trim()) await deleteFact(fact.id);
   }
+  await syncWorkingMemoryField(key, null);
 }
 
 /** Clears Mastra's WorkingMemory back to an empty template (used by memory reset). */
 export async function clearWorkingMemoryBlock(): Promise<void> {
-  try {
+  profileResetRevision = ++profileMutationRevision;
+  const task = profileWriteQueue.then(async () => {
     const { mastra } = await import('../mastra/index.js');
-    const agent = mastra.getAgent('museAgent');
-    const agentMemory = await agent.getMemory();
-    if (!agentMemory) return;
-    await agentMemory.updateWorkingMemory({
-      threadId: 'main',
-      resourceId: 'owner',
-      workingMemory: '',
-    });
-  } catch (error) {
-    console.warn('[profile] working memory clear failed', error);
-  }
+    const agentMemory = await mastra.getAgent('museAgent').getMemory();
+    if (!agentMemory) throw new Error('WorkingMemory is unavailable');
+    await agentMemory.updateWorkingMemory({ threadId: 'main', resourceId: 'owner', workingMemory: '' });
+  });
+  profileWriteQueue = task.catch(() => undefined);
+  return task;
 }
 
 /**
@@ -317,9 +287,9 @@ export async function buildProfileSummary(turnText?: string): Promise<ProfileSum
   const missing: ProfileGap[] = [];
 
   for (const field of PROFILE_FIELDS) {
-    const fromMemory = valueFromBlock(block, TEMPLATE_LABELS[field.key] ?? field.label);
+    const fromMemory = readProfileValue(block, field.key);
     const fact = byKey.get(field.key);
-    const content = fromMemory ?? (fact ? asText(fact) : null);
+    const content = fromMemory ?? (fact ? cleanProfileValue(fact.content, [field.label, PROFILE_TEMPLATE_LABELS[field.key] ?? field.label]) : null);
 
     if (content) {
       earned += field.weight;
