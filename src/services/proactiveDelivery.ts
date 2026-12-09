@@ -39,7 +39,11 @@ async function rainSummaryFor(event: ContextEventEnvelope): Promise<string | und
   // "Left home" is the only event where precipitation changes the answer today.
   if (event.type !== 'geofence.exit') return undefined;
   const snapshot = getLiveSnapshot();
-  const city = snapshot?.location?.city;
+  const payloadCity =
+    typeof event.payload?.city === 'string' && event.payload.city.trim()
+      ? event.payload.city.trim()
+      : undefined;
+  const city = payloadCity ?? snapshot?.location?.city;
   if (!city) return undefined;
   try {
     const outlook = await getRainOutlook({ city, hours: 2, threshold: 60 });

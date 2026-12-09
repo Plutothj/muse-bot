@@ -13,6 +13,8 @@ export type MusePromptContext = {
   todaySteps: number;
   sedentaryMinutes: number;
   lastNightSleepHours: number | string;
+  restingHeartRate: number | string;
+  hrvMs: number | string;
   batteryPct: number;
   isCharging: boolean;
   networkType: string;
@@ -20,6 +22,7 @@ export type MusePromptContext = {
   isInMeeting: boolean;
   nextEventTitle: string;
   nextEventInMin: number | string;
+  devicePermissions: string;
   weatherAlertOrSummary: string;
   pendingPackagesAndTasks: string;
   memorySummary: string;
@@ -42,6 +45,8 @@ const defaults: MusePromptContext = {
   todaySteps: 0,
   sedentaryMinutes: 0,
   lastNightSleepHours: '未知',
+  restingHeartRate: '未知',
+  hrvMs: '未知',
   batteryPct: 0,
   isCharging: false,
   networkType: 'unknown',
@@ -49,6 +54,7 @@ const defaults: MusePromptContext = {
   isInMeeting: false,
   nextEventTitle: '无',
   nextEventInMin: '—',
+  devicePermissions: '未上报',
   weatherAlertOrSummary: '暂无',
   pendingPackagesAndTasks: '暂无',
   memorySummary: '暂无长期记忆摘要',
@@ -181,9 +187,10 @@ export function buildLiveContextBlock(overrides: Partial<MusePromptContext> = {}
 以下是用户手机端最新同步的状态快照（若字段缺失说明用户未授权该维度，切勿猜测或编造）：
 - 当前本地时间：${ctx.localTime} (${ctx.timezone}, ${ctx.dayType})
 - 当前位置语义：${ctx.placeTag} (${ctx.placeName})，城市：${ctx.city}，是否移动中：${ctx.isMoving}
-- 当前运动与精力：活动状态=${ctx.currentActivity}，今日步数=${ctx.todaySteps}，连续久坐=${ctx.sedentaryMinutes}分钟，昨晚睡眠=${ctx.lastNightSleepHours}小时
+- 当前运动与精力：活动状态=${ctx.currentActivity}，今日步数=${ctx.todaySteps}，连续久坐=${ctx.sedentaryMinutes}分钟，昨晚睡眠=${ctx.lastNightSleepHours}小时，静息心率=${ctx.restingHeartRate}，HRV=${ctx.hrvMs}
 - 设备与外设：电量=${ctx.batteryPct}%（充电中=${ctx.isCharging}），网络=${ctx.networkType}，音频输出=${ctx.audioOutput}
 - 近期日程：当前开会中=${ctx.isInMeeting}，下一日程=${ctx.nextEventTitle}（${ctx.nextEventInMin}分钟后）
+- 手机端权限状态：${ctx.devicePermissions}
 - 实时天气预警：${ctx.weatherAlertOrSummary}
 - 待处理快递/待办摘要：${ctx.pendingPackagesAndTasks}
 </user_live_context>`;

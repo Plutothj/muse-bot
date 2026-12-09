@@ -67,8 +67,34 @@ function nextEventMinutes(startAt?: string): number | string {
   return Math.max(0, Math.round(diff / 60000));
 }
 
+function formatPermissionsLine(snapshot: ReturnType<typeof getLiveSnapshot>): string {
+  const p = snapshot?.permissions;
+  if (!p) return '未上报（可调用 device.android_permission_status 查询）';
+  const loc =
+    p.location === 'always' ? '始终允许' : p.location === 'foreground' ? '仅使用时' : '未授权';
+  const health =
+    p.health === 'granted'
+      ? '开'
+      : p.health === 'partial'
+        ? '部分'
+        : p.health === 'unavailable'
+          ? '不支持'
+          : '关';
+  return [
+    `定位=${loc}`,
+    `通知=${p.postNotifications ? '开' : '关'}`,
+    `日历=${p.calendar ? '开' : '关'}`,
+    `健康=${health}`,
+    `通讯录=${p.contacts ? '开' : '关'}`,
+    `通知使用权=${p.notificationListener ? '开' : '关'}`,
+    `无障碍=${p.accessibility ? '开' : '关'}`,
+    `电池白名单=${p.batteryExempt ? '开' : '关'}`,
+  ].join(' · ');
+}
+
 export function promptContextFromSnapshot(snapshot: ReturnType<typeof getLiveSnapshot>) {
   if (!snapshot) return undefined;
+  const steps = Math.max(snapshot.motion?.todaySteps ?? 0, snapshot.health?.stepsToday ?? 0);
   return {
     localTime: new Date().toLocaleString('zh-CN', { timeZone: snapshot.timezone ?? 'Asia/Shanghai' }),
     timezone: snapshot.timezone ?? 'Asia/Shanghai',
@@ -77,9 +103,11 @@ export function promptContextFromSnapshot(snapshot: ReturnType<typeof getLiveSna
     city: snapshot.location?.city ?? '未知城市',
     isMoving: snapshot.location?.isMoving ?? false,
     currentActivity: snapshot.motion?.currentActivity ?? 'unknown',
-    todaySteps: snapshot.motion?.todaySteps ?? 0,
+    todaySteps: steps,
     sedentaryMinutes: snapshot.motion?.sedentaryMinutes ?? 0,
     lastNightSleepHours: snapshot.health?.lastNightSleepHours ?? '未知',
+    restingHeartRate: snapshot.health?.restingHeartRate ?? '未知',
+    hrvMs: snapshot.health?.hrvMs ?? '未知',
     batteryPct: Math.round((snapshot.device?.batteryLevel ?? 0) * 100),
     isCharging: snapshot.device?.isCharging ?? false,
     networkType: snapshot.device?.networkType ?? 'unknown',
@@ -87,6 +115,7 @@ export function promptContextFromSnapshot(snapshot: ReturnType<typeof getLiveSna
     isInMeeting: snapshot.calendarHint?.isInMeetingNow ?? false,
     nextEventTitle: snapshot.calendarHint?.nextEventTitle ?? '无',
     nextEventInMin: nextEventMinutes(snapshot.calendarHint?.nextEventStartAt),
+    devicePermissions: formatPermissionsLine(snapshot),
   };
 }
 

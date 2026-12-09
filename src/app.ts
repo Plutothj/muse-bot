@@ -122,7 +122,10 @@ app.post('/notifications/test', async (c) => {
 app.get('/v1/agent/status', (c) => c.json(getAgentStatus()))
 
 app.post('/v1/context/events', async (c) => {
-  const body = await c.req.json<{ events?: unknown[] }>()
+  const body = await c.req.json<{ events?: unknown[]; snapshot?: Record<string, unknown> }>()
+  if (body.snapshot && typeof body.snapshot === 'object') {
+    setLiveSnapshot(body.snapshot as never)
+  }
   const events = Array.isArray(body.events) ? body.events : []
   const result = await ingestContextEvents(events as never)
 

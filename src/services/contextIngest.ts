@@ -14,6 +14,7 @@ function merge(current: LiveContextSnapshot | null, delta: LiveContextSnapshot):
     health: { ...current?.health, ...delta.health },
     device: { ...current?.device, ...delta.device },
     calendarHint: { ...current?.calendarHint, ...delta.calendarHint },
+    permissions: { ...current?.permissions, ...delta.permissions },
   };
 }
 

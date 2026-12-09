@@ -1,4 +1,5 @@
 import type { PlaceSemanticTag } from '../types/context.js';
+import { listPlaces } from '../storage/places.js';
 import { AMAP_TYPES, searchNearby, type NearbyPlace } from './amap.js';
 
 /**
@@ -66,17 +67,55 @@ export async function inferPlaceTag(input: {
 }): Promise<Classified> {
   const { lat, lng } = input;
 
-  // 1. A geofence the user defined is authoritative.
-  if (input.fences?.length) {
-    for (const fence of input.fences) {
+  // 1. A geofence or saved place the user defined is authoritative.
+  const effectiveFences =
+    input.fences && input.fences.length > 0
+      ? input.fences
+      : await listPlaces()
+          .then((saved) =>
+            saved.map((place) => {
+              const rawTag = place.key.replace(/^place:/, '');
+              const tag: PlaceSemanticTag =
+                rawTag === 'home' ||
+                rawTag === 'office' ||
+                rawTag === 'gym' ||
+                rawTag === 'supermarket' ||
+                rawTag === 'transit'
+                  ? rawTag
+                  : 'custom';
+              return {
+                id: place.key,
+                label: place.label,
+                tag,
+                latitude: place.lat,
+                longitude: place.lng,
+                radius: rawTag === 'office' ? 280 : 200,
+              };
+            }),
+          )
+          .catch(() => []);
+
+  if (effectiveFences.length) {
+    let closest: {
+      fence: (typeof effectiveFences)[number] & { label?: string };
+      distance: number;
+    } | null = null;
+    for (const fence of effectiveFences) {
       const distance = haversine(lat, lng, fence.latitude, fence.longitude);
-      if (distance <= fence.radius) {
-        return {
-          tag: fence.tag,
-          reason: `geofence:${fence.id}`,
-          anchor: { name: fence.tag, type: 'user-geofence', distance: Math.round(distance) },
-        };
+      if (distance <= fence.radius && (!closest || distance < closest.distance)) {
+        closest = { fence, distance };
       }
+    }
+    if (closest) {
+      return {
+        tag: closest.fence.tag,
+        reason: `geofence:${closest.fence.id}`,
+        anchor: {
+          name: closest.fence.label ?? closest.fence.tag,
+          type: 'user-geofence',
+          distance: Math.round(closest.distance),
+        },
+      };
     }
   }
 

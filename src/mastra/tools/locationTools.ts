@@ -43,16 +43,24 @@ function resolveOrigin(input?: { lat?: number; lng?: number }): { lat: number; l
  * sent the model chasing a permission that was never the problem.
  */
 function missingOriginNote(tool: 'resolve' | 'nearby' | 'route'): string {
-  const city = getLiveSnapshot()?.location?.city;
+  const snapshot = getLiveSnapshot();
+  const city = snapshot?.location?.city;
+  const locPerm = snapshot?.permissions?.location;
+
   if (city) {
     const prefix = `快照只有城市级位置（${city}），App 的位置精度是「仅城市」，没有上报经纬度。`;
     return tool === 'resolve'
       ? `${prefix}需要街道级位置时，先调用 device.get_precise_location 取当前坐标，再带 lat/lng 重试；也可以请用户在「感知设置」里把位置精度切到「精确」。`
       : `${prefix}先调用 device.get_precise_location 取得坐标后再重试。`;
   }
+  if (locPerm === 'always' || locPerm === 'foreground') {
+    return tool === 'resolve'
+      ? '手机已授权定位，但最新快照暂未携带坐标。请直接调用 call_android_device(device.get_precise_location) 实时取坐标后再解析。'
+      : '手机已授权定位，但快照暂未携带坐标。请先调用 call_android_device(device.get_precise_location) 取得坐标后再重试。';
+  }
   return tool === 'resolve'
-    ? '没有可用坐标：手机未授权定位。请先调用 device.get_precise_location，或询问用户所在位置。'
-    : '没有可用坐标：手机未授权定位。先调用 device.get_precise_location 取得坐标后再重试。';
+    ? '没有可用坐标：手机可能尚未授权定位或尚未同步位置。请先调用 call_android_device(device.get_precise_location)（未授权时手机会自动弹出权限引导卡），或询问用户所在位置。'
+    : '没有可用坐标：请先调用 call_android_device(device.get_precise_location) 获取当前坐标（未授权时会自动引导开启）。';
 }
 
 export const resolveLocation = createTool({

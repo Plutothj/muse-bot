@@ -40,6 +40,7 @@ const COOLDOWN_MINUTES: Record<string, number> = {
   'input.clipboard_detected': 5,
   'nfc.tag_scanned': 60,
   'location.city_changed': 24 * 60,
+  'location.significant_move': 30,
   'parking.detected': 10,
 };
 
@@ -52,6 +53,8 @@ function baseTier(event: ContextEventEnvelope): DeliveryTier {
     case 'geofence.enter':
     case 'location.city_changed':
       return 2;
+    case 'location.significant_move':
+      return 1;
     case 'activity.ended':
     case 'health.sleep_synced':
     case 'health.sedentary_alert':
@@ -87,20 +90,31 @@ function describeEvent(
 ): { title: string; body: string } {
   const payload = event.payload ?? {};
   switch (event.type) {
-    case 'geofence.exit':
+    case 'geofence.exit': {
+      const place = String(payload.label ?? '家');
       return {
-        title: '出门提醒',
-        body: extra.rainSummary ?? '刚离开家，需要我关注路上的天气和路况吗？',
+        title: `离开${place}`,
+        body: extra.rainSummary ?? `刚离开${place}，需要我关注路上的天气和路况吗？`,
       };
-    case 'geofence.enter':
+    }
+    case 'geofence.enter': {
+      const place = String(payload.label ?? '常去的地点');
       return {
-        title: '顺路提醒',
+        title: `到达${place}`,
         body: payload.parcels
-          ? `快到家了，驿站有 ${String(payload.parcels)} 个快递待取${
+          ? `快到${place}了，驿站有 ${String(payload.parcels)} 个快递待取${
               payload.pickupCode ? `（取件码 ${String(payload.pickupCode)}）` : ''
             }。`
-          : '你到常去的地点了，要我列一份顺路清单吗？',
+          : `已到达「${place}」，需要我帮你核对待办或顺路清单吗？`,
       };
+    }
+    case 'location.significant_move': {
+      const to = String(payload.toPlace ?? payload.district ?? payload.city ?? '新地点');
+      return {
+        title: '位置已更新',
+        body: `位置变化至「${to}」（移动约 ${String(payload.distanceMeters ?? 0)} 米）。`,
+      };
+    }
     case 'location.city_changed':
       return {
         title: '跨城提醒',
@@ -173,7 +187,10 @@ export function decideProactive(input: {
   // --- Context gate ---
   const inMeeting = snapshot?.calendarHint?.isInMeetingNow === true;
   const driving = snapshot?.motion?.currentActivity === 'automotive';
-  const onCall = (snapshot?.device as { isOnPhoneCall?: boolean } | undefined)?.isOnPhoneCall === true;
+  const onCall =
+    snapshot?.device?.call?.inCall === true ||
+    snapshot?.device?.call?.ringing === true ||
+    snapshot?.device?.isOnPhoneCall === true;
   const quiet = isQuietHours(settings.quietHours, now);
   const blockedBy = inMeeting ? 'meeting' : driving ? 'driving' : onCall ? 'on_call' : quiet ? 'quiet_hours' : null;
 

@@ -4,6 +4,26 @@ export type ProactivityLevel = 'off' | 'urgent_only' | 'balanced' | 'proactive';
 
 export type PlaceSemanticTag = 'home' | 'office' | 'gym' | 'supermarket' | 'transit' | 'custom' | 'unknown';
 
+export type DevicePermissionSummary = {
+  postNotifications?: boolean;
+  location?: 'always' | 'foreground' | 'denied';
+  calendar?: boolean;
+  batteryExempt?: boolean;
+  motion?: boolean;
+  health?: 'granted' | 'partial' | 'denied' | 'unavailable';
+  notificationListener?: boolean;
+  usage?: boolean;
+  contacts?: boolean;
+  microphone?: boolean;
+  camera?: boolean;
+  accessibility?: boolean;
+  sms?: boolean;
+  call?: boolean;
+  callLog?: boolean;
+  phoneState?: boolean;
+  photos?: 'granted' | 'limited' | 'denied';
+};
+
 export type LiveContextSnapshot = {
   updatedAt?: string;
   timezone?: string;
@@ -13,9 +33,13 @@ export type LiveContextSnapshot = {
     district?: string;
     lat?: number;
     lng?: number;
+    accuracyM?: number;
+    provider?: string;
+    address?: string;
     placeTag?: PlaceSemanticTag;
     placeName?: string;
     isMoving?: boolean;
+    fixedAt?: string;
   };
   motion?: {
     currentActivity?: ActivityType;
@@ -25,7 +49,9 @@ export type LiveContextSnapshot = {
   };
   health?: {
     lastNightSleepHours?: number;
+    restingHeartRate?: number;
     hrvMs?: number;
+    stepsToday?: number;
     readinessLevel?: 'low' | 'normal' | 'high';
   };
   device?: {
@@ -35,12 +61,18 @@ export type LiveContextSnapshot = {
     networkType?: 'wifi' | 'cellular' | 'offline';
     appState?: 'active' | 'background' | 'inactive';
     audioOutput?: 'speaker' | 'headphones' | 'carplay' | 'unknown';
+    call?: {
+      inCall?: boolean;
+      ringing?: boolean;
+    };
+    isOnPhoneCall?: boolean;
   };
   calendarHint?: {
     isInMeetingNow?: boolean;
     nextEventTitle?: string;
     nextEventStartAt?: string;
   };
+  permissions?: DevicePermissionSummary;
 };
 
 export type ContextEventEnvelope = {
