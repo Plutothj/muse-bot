@@ -73,6 +73,10 @@ app.use('/api/*', async (c, next) => {
 app.use('/v1/*', async (c, next) => {
   if (!apiToken) return next()
   if (c.req.header('Authorization') === `Bearer ${apiToken}`) return next()
+  // The WebSocket handler documents `?token=` for clients that cannot set an
+  // Authorization header on an upgrade (browsers, some embedded runtimes).
+  // Without this exception that documented path always died on this guard.
+  if (c.req.path === '/v1/ws' && c.req.query('token') === apiToken) return next()
   return c.json({ error: 'Unauthorized' }, 401)
 })
 
