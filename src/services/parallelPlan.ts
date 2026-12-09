@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
 import { pushToClients } from './serverPush.js';
+import { finishRun, registerRun } from './runRegistry.js';
+import { guardFor, releaseGuard, type RunLoopGuard } from './loopGuard.js';
 
 /**
  * Parallel plan orchestration.
@@ -139,6 +141,18 @@ export async function runPlan(
   };
   plans.set(plan.state.planId, entry);
 
+  // A plan is a real run: it must appear in /v1/runs (so the phone's activity
+  // console can stop it) and it must obey the same loop guard as a chat turn.
+  // Without this, `/v1/runs` only ever listed chat turns and the emergency stop
+  // could not reach sub-agents.
+  const planTier = 'heavy' as const;
+  const run = registerRun({
+    threadId: plan.state.threadId,
+    tier: planTier,
+    label: `计划：${plan.state.goalSummary.slice(0, 40)}`,
+  });
+  const guard: RunLoopGuard = guardFor(run.runId);
+
   const publish = async () => {
     entry.state.updatedAt = new Date().toISOString();
     const current = snapshot(entry.state.planId);
@@ -174,6 +188,13 @@ export async function runPlan(
     await publish();
 
     try {
+      // Same guard as chat: an identical repeated tool call is blocked before it
+      // executes, so a spinning lane cannot burn the whole step budget.
+      if (guard.beforeToolCall(task.assignedAgent, entry.prompts.get(task.taskId) ?? '').blocked) {
+        task.status = 'failed';
+        task.progressText = '重复调用被拦截';
+        return;
+      }
       const agent = (
         mastra as unknown as { getAgent: (id: string) => { generate: (input: string, options: unknown) => Promise<{ text?: string }> } }
       ).getAgent(AGENT_IDS[task.assignedAgent]);
@@ -259,6 +280,8 @@ export async function runPlan(
   }
 
   await publish();
+  finishRun(run.runId);
+  releaseGuard(run.runId);
   return snapshot(entry.state.planId) ?? entry.state;
 }
 

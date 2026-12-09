@@ -18,8 +18,17 @@ import type {
   WorkflowTrigger,
 } from '../types/spaces.js';
 import { pushToClients } from './serverPush.js';
+
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 import { beginBackgroundTask, endBackgroundTask } from './agentStatus.js';
-import { upsertFeed } from '../storage/spaces.js';
+import { finishRun, registerRun } from './runRegistry.js';
+import { guardFor, releaseGuard } from './loopGuard.js';
+import { upsertArtifact, upsertFeed } from '../storage/spaces.js';
 import { bumpWorkflowOutcome } from '../storage/workflows.js';
 
 /**
@@ -118,6 +127,16 @@ export async function runWorkflow(input: {
   // Surfaces the automation in the header as 后台任务 · <name> while it runs.
   beginBackgroundTask(runId, `自动化「${workflow.name}」`);
 
+  // Workflows are also real runs: visible in /v1/runs, stoppable from the phone,
+  // and subject to the same repeat-call guard as a chat turn.
+  const wfRun = registerRun({
+    threadId: 'main',
+    tier: 'standard',
+    label: `自动化：${workflow.name}`,
+    runId: `wfrun-${workflow.id}-${Date.now()}`,
+  });
+  const guard = guardFor(wfRun.runId);
+
   const emit = () =>
     pushToClients({
       type: 'workflow_run',
@@ -136,6 +155,9 @@ export async function runWorkflow(input: {
     const outputs: string[] = [];
 
     for (const [index, step] of workflow.steps.entries()) {
+      if (guard.beforeToolCall(step.agentOrTool, step.prompt ?? step.label).blocked) {
+        throw new Error(`步骤「${step.label}」重复调用被拦截`);
+      }
       const at = new Date().toISOString();
       logs.push({ at, stepId: step.stepId, message: `开始：${step.label}`, level: 'info' });
       emit();
@@ -224,6 +246,8 @@ export async function runWorkflow(input: {
     finishedAt,
   });
   emit();
+  finishRun(wfRun.runId);
+  releaseGuard(wfRun.runId);
   endBackgroundTask(runId);
 
   return {

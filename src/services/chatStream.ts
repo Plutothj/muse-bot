@@ -300,6 +300,9 @@ export async function chatStreamHandler(c: Context) {
         const requestContext = new RequestContext();
         if (contextPatch) requestContext.set('museContext', contextPatch);
         requestContext.set('threadId', threadId);
+        // Audit rows written by tools attach this so an undo can be traced back
+        // to the turn that produced it.
+        requestContext.set('runId', run.runId);
         // Gives the memory retriever the current question to score against.
         requestContext.set('memoryQuery', prompt);
 

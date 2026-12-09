@@ -49,6 +49,13 @@ function threadFrom(context: unknown): string {
   return typeof fromContext === 'string' && fromContext ? fromContext : 'main';
 }
 
+/** The chat run that invoked this tool, for the audit trail. */
+function runIdFrom(context: unknown): string | undefined {
+  const ctx = context as { requestContext?: { get?: (key: string) => unknown } } | undefined;
+  const value = ctx?.requestContext?.get?.('runId');
+  return typeof value === 'string' && value ? value : undefined;
+}
+
 export const requestUserApproval = createTool({
   id: 'request_user_approval',
   description:
@@ -157,15 +164,22 @@ export const publishArtifact = createTool({
     htmlContent: z.string().optional().describe('Self-contained HTML for interactive_web artifacts'),
     fileUrl: z.string().optional().describe('URL when the artifact is a hosted file'),
     goalId: z.string().optional().describe('Attach this artifact to a goal'),
+    artifactId: z
+      .string()
+      .optional()
+      .describe('Pass an existing artifact id to update it in place; omit to create a new one'),
   }),
   outputSchema: surfaceOutput,
-  execute: async (input) => {
+  execute: async (input, context) => {
     // Updating an existing artifact must snapshot the old HTML, otherwise the
-    // overwrite is unrecoverable.
-    if (input.goalId) {
-      const prior = await getArtifactRow(input.goalId);
+    // overwrite is unrecoverable. The id must be the *artifact* id — this used
+    // to look it up by goalId, so the update path could never match.
+    if (input.artifactId) {
+      const prior = await getArtifactRow(input.artifactId);
       if (prior) {
         await recordAction({
+          runId: runIdFrom(context),
+          after: { htmlContent: String(input.htmlContent ?? '').slice(0, 2000) },
           actionType: 'artifact_edit',
           summary: `更新 Artifact「${prior.title}」`,
           before: {
@@ -181,7 +195,7 @@ export const publishArtifact = createTool({
       }
     }
 
-    const artifactId = `artifact-${crypto.randomUUID()}`;
+    const artifactId = input.artifactId ?? `artifact-${crypto.randomUUID()}`;
     const updatedAt = new Date().toISOString();
     await upsertArtifact({ id: artifactId, ...input });
     pushToClients({
@@ -219,13 +233,17 @@ export const upsertGoalTool = createTool({
     progress: z.number(),
     status: z.string(),
   }),
-  execute: async (input) => {
+  execute: async (input, context) => {
     const id = input.goalId ?? `goal-${crypto.randomUUID()}`;
     if (input.goalId && input.steps) {
       // Snapshot the *old* checklist: recording the incoming one made undo a
       // no-op (it restored the state that had just been applied).
       const previous = await getGoalRow(id);
       await recordAction({
+        runId: runIdFrom(context),
+        after: {
+          steps: input.steps.map((step, index) => ({ id: `${id}-s${index + 1}`, done: step.done })),
+        },
         actionType: 'goal_step',
         summary: `更新目标「${input.title}」的步骤清单`,
         before: {

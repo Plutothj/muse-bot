@@ -203,11 +203,73 @@ export async function syncWorkflowSchedules(): Promise<void> {
 }
 
 /** Runs workflows whose trigger is a context event. */
+/**
+ * Evaluates a workflow's optional condition against the event payload.
+ *
+ * Conditions are a small, deliberate subset so they stay predictable:
+ *   "batteryLevel < 0.2"   numeric comparison
+ *   "city == 上海"         string equality
+ *   "placeTag != home"     string inequality
+ *   "isCharging == true"   boolean
+ *
+ * Anything unparseable evaluates false and logs — silently firing a workflow on
+ * a typo is worse than not firing it.
+ */
+export function matchesCondition(
+  condition: string | undefined,
+  payload: Record<string, unknown>,
+): boolean {
+  if (!condition?.trim()) return true;
+  const match = condition.match(/^\s*([A-Za-z0-9_.]+)\s*(<=|>=|==|!=|<|>)\s*(.+?)\s*$/);
+  if (!match) {
+    console.warn(`[cron] unparseable workflow condition: ${condition}`);
+    return false;
+  }
+  const [, rawPath, operator, rawExpected] = match;
+  const actual = rawPath
+    .split('.')
+    .reduce<unknown>((acc, key) => (acc && typeof acc === 'object' ? (acc as never)[key] : undefined), payload);
+  const expectedLiteral = rawExpected.replace(/^['"]|['"]$/g, '');
+  const expectedNumber = Number(expectedLiteral);
+
+  if (operator === '==' || operator === '!=') {
+    const equal =
+      typeof actual === 'boolean'
+        ? String(actual) === expectedLiteral.toLowerCase()
+        : !Number.isNaN(expectedNumber) && typeof actual === 'number'
+          ? actual === expectedNumber
+          : String(actual ?? '') === expectedLiteral;
+    return operator === '==' ? equal : !equal;
+  }
+
+  const left = Number(actual);
+  const right = Number(expectedLiteral);
+  if (Number.isNaN(left) || Number.isNaN(right)) return false;
+  switch (operator) {
+    case '<':
+      return left < right;
+    case '>':
+      return left > right;
+    case '<=':
+      return left <= right;
+    case '>=':
+      return left >= right;
+    default:
+      return false;
+  }
+}
+
 export async function triggerEventWorkflows(eventType: string, payload: Record<string, unknown>): Promise<void> {
   const workflows = await listWorkflows();
   for (const workflow of workflows) {
     if (!workflow.enabled || workflow.trigger.type !== 'context_event') continue;
     if (workflow.trigger.eventType !== eventType) continue;
+    // `condition` used to be ignored entirely, so "只在我到家时" fired on every
+    // geofence event including leaving.
+    if (!matchesCondition(workflow.trigger.condition, payload)) {
+      console.log(`[cron] workflow ${workflow.name} skipped: condition not met`);
+      continue;
+    }
     void runWorkflow({ workflowId: workflow.id, reason: 'event' }).catch((error) =>
       console.warn(`[cron] event workflow ${workflow.id} failed`, error),
     );
