@@ -120,6 +120,32 @@ this script.
 - keeps SQLite state in the `app_data` volume, with `./deploy.sh --backup` for a
   stop-consistent snapshot and `./deploy.sh --logs` / `--down` for operations.
 
+### Mainland China mirrors
+
+Docker Hub access can return 403/rate-limit/timeouts, and `pnpm install` can stall. The
+build defaults to `NPM_REGISTRY=https://registry.npmmirror.com`; override it in `.env` for
+another network.
+
+For Docker Hub, configure a working registry mirror once (this edits
+`/etc/docker/daemon.json`, backs it up and restarts Docker):
+
+```bash
+sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com
+```
+
+Tencent Cloud CVM uses the URL above; on other clouds pass a mirror your network can reach
+(e.g. `https://docker.m.daocloud.io`). Verify with `docker info | grep -A5 "Registry Mirrors"`.
+
+`registry-mirrors` only covers Docker Hub. The AIO Sandbox image comes from GHCR; if
+`ghcr.io/agent-infra/sandbox` is blocked, set a reachable mirror in `.env`:
+
+```env
+SANDBOX_IMAGE=<your-ghcr-mirror>/agent-infra/sandbox:latest
+```
+
+`MINIO_IMAGE` and `CADDY_IMAGE` are also overridable if your mirror requires prefixed image
+names.
+
 If `BOT_API_TOKEN` is set, call the API with `Authorization: Bearer <token>` (file links
 also accept `?token=`) and enter the same token in Muse → 设置 → 系统与诊断 → 服务器.
 

@@ -1,8 +1,14 @@
 FROM node:24-bookworm-slim AS build
+# China-friendly default; override with
+#   --build-arg NPM_REGISTRY=https://registry.npmjs.org
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ENV npm_config_registry=$NPM_REGISTRY
+ENV COREPACK_NPM_REGISTRY=$NPM_REGISTRY
 RUN corepack enable
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN pnpm config set registry "$NPM_REGISTRY" \
+ && pnpm install --frozen-lockfile --registry "$NPM_REGISTRY"
 COPY tsconfig.json ./
 COPY src ./src
 RUN pnpm build

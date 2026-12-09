@@ -363,8 +363,26 @@ if [[ $NO_BUILD -eq 0 ]]; then
   UP_ARGS+=(--build)
 fi
 
+PULL_SERVICES=(sandbox minio)
+if [[ "$PROXY_MODE" == "caddy" ]]; then
+  PULL_SERVICES+=(caddy)
+fi
+log "Pulling runtime images: ${PULL_SERVICES[*]}"
+if ! compose pull "${PULL_SERVICES[@]}"; then
+  warn "Image pull failed. For a restricted network:"
+  warn "  sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com"
+  warn "  or set SANDBOX_IMAGE/MINIO_IMAGE/CADDY_IMAGE in .env to a reachable mirror"
+  exit 1
+fi
+
 log "Starting stack: compose ${UP_ARGS[*]}"
-compose "${UP_ARGS[@]}"
+if ! compose "${UP_ARGS[@]}"; then
+  warn "Build or start failed. Check:"
+  warn "  Docker Hub mirror: sudo ./scripts/setup-docker-mirror.sh <mirror-url>"
+  warn "  pnpm registry:    NPM_REGISTRY=https://registry.npmmirror.com in .env"
+  warn "  GHCR sandbox:     SANDBOX_IMAGE=<reachable-ghcr-mirror>/agent-infra/sandbox:latest"
+  exit 1
+fi
 
 log "Waiting for the app health check"
 APP_CID="$(compose ps -q app || true)"

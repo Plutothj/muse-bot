@@ -1,6 +1,10 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        # China-friendly pnpm registry. Override in .env for another network.
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     restart: unless-stopped
     # All model/Amap/DeepSeek/cron settings come from the same .env the operator
     # fills for the host. Explicit values below win over env_file where the
@@ -56,7 +60,7 @@ services:
       start_period: 20s
 
   sandbox:
-    image: ghcr.io/agent-infra/sandbox:latest
+    image: ${SANDBOX_IMAGE:-ghcr.io/agent-infra/sandbox:latest}
     container_name: aio-sandbox
     restart: unless-stopped
     security_opt:
@@ -80,7 +84,7 @@ services:
       start_period: 30s
 
   minio:
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE:-minio/minio:latest}
     container_name: muse-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
@@ -101,7 +105,7 @@ services:
       start_period: 10s
 
   caddy:
-    image: caddy:2-alpine
+    image: ${CADDY_IMAGE:-caddy:2-alpine}
     # Opt-in: servers that already run nginx on :80/:443 use APP_PORT instead.
     profiles: ["caddy"]
     restart: unless-stopped
