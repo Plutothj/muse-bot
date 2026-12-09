@@ -137,6 +137,14 @@ export const PROFILE_FIELDS: ProfileField[] = [
     ask: '你常去的公司或常待的地方在哪一片？有大致区域就行。',
     why: '用于通勤与就近推荐',
   },
+  {
+    key: 'home_city',
+    label: '常住城市',
+    category: 'identity',
+    weight: 2,
+    ask: '你平时常住哪个城市？查天气和本地推荐会更准。',
+    why: '决定本地天气、出行与生活推荐默认城市',
+  },
 ];
 
 /** A field the profile still wants, with its current state. */
@@ -201,14 +209,86 @@ async function readWorkingMemoryBlock(): Promise<string | null> {
   }
 }
 
+const PLACEHOLDER_VALUES = new Set([
+  '',
+  '-',
+  '—',
+  '无',
+  '暂无',
+  '未知',
+  '未填写',
+  '（未填写）',
+  '起床 / 就寝',
+  '起床/就寝',
+]);
+
 /** Pulls `- **label**: value` out of the working-memory Markdown block. */
 function valueFromBlock(block: string | null, label: string): string | null {
   if (!block) return null;
-  // Tolerates `- **称呼**: 小王` and `- **称呼**：小王` (both colon widths).
-  const pattern = new RegExp(`\\*\\*${label.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\*\\*\\s*[:：]\\s*(.+)`);
+  // Tolerates `- **称呼**: 小王` and `- **称呼**：小王` (both colon widths),
+  // and properly escapes regex metacharacters like parentheses in `身高(cm)`.
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`\\*\\*${escaped}\\*\\*\\s*[:：]\\s*(.+)`);
   const match = block.match(pattern);
   const value = match?.[1]?.trim();
-  return value && value.length > 0 ? value : null;
+  if (!value || PLACEHOLDER_VALUES.has(value)) return null;
+  return value;
+}
+
+/**
+ * Updates or clears one field inside Mastra's WorkingMemory block so edits and
+ * deletions made in `/settings/memory` stay in sync with what `museAgent` sees.
+ */
+export async function syncWorkingMemoryField(key: string, value: string | null): Promise<void> {
+  const label = TEMPLATE_LABELS[key];
+  if (!label) return;
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const agent = mastra.getAgent('museAgent');
+    const agentMemory = await agent.getMemory();
+    if (!agentMemory) return;
+
+    const existing =
+      (await agentMemory.getWorkingMemory({ threadId: 'main', resourceId: 'owner' })) ?? '';
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const lineRe = new RegExp(`^(-\\s*\\*\\*${escaped}\\*\\*\\s*[:：]).*$`, 'm');
+    const cleaned = value?.trim() ?? '';
+
+    let next: string;
+    if (lineRe.test(existing)) {
+      next = existing.replace(lineRe, cleaned ? `$1 ${cleaned}` : `$1`);
+    } else if (cleaned) {
+      const prefix = existing.trim() ? `${existing.trimEnd()}\n` : '# 用户画像\n';
+      next = `${prefix}- **${label}**: ${cleaned}\n`;
+    } else {
+      return;
+    }
+
+    await agentMemory.updateWorkingMemory({
+      threadId: 'main',
+      resourceId: 'owner',
+      workingMemory: next,
+    });
+  } catch (error) {
+    console.warn('[profile] working memory sync failed', error);
+  }
+}
+
+/** Clears Mastra's WorkingMemory back to an empty template (used by memory reset). */
+export async function clearWorkingMemoryBlock(): Promise<void> {
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const agent = mastra.getAgent('museAgent');
+    const agentMemory = await agent.getMemory();
+    if (!agentMemory) return;
+    await agentMemory.updateWorkingMemory({
+      threadId: 'main',
+      resourceId: 'owner',
+      workingMemory: '',
+    });
+  } catch (error) {
+    console.warn('[profile] working memory clear failed', error);
+  }
 }
 
 /**
@@ -322,7 +402,7 @@ export function buildProfileAskHint(summary: ProfileSummary): string | undefined
   if (summary.settled) return undefined;
   const next = summary.askable[0];
   if (!next) return undefined;
-  return `本轮如果气氛合适，最多问一个问题：「${next.ask}」——它影响：${next.why}。不合适就什么都不问。`;
+  return `如果本轮话题自然契合或属于轻松聊天，可以在回答完正事后顺手带一句：「${next.ask}」（用于：${next.why}）。如果用户正在处理紧急事务则延后再问。`;
 }
 
 /** Combined rendering, kept for callers that want one blob (debug screens). */

@@ -1,7 +1,9 @@
 import type { Context } from 'hono';
+import { Agent } from '@mastra/core/agent';
 import { RequestContext } from '@mastra/core/request-context';
 import { createUIMessageStream, createUIMessageStreamResponse, type ModelMessage } from 'ai';
 
+import { defaultModel } from '../mastra/config.js';
 import { getLiveSnapshot } from './liveContext.js';
 import { buildLiveContextBlock } from '../mastra/prompts/systemPrompt.js';
 import { beginChatTask, endChatTask, setChatTaskPhase } from './agentStatus.js';
@@ -248,49 +250,109 @@ function buildModelInput(
 /** Human labels for the progress chip shown above the stream. */
 const TOOL_LABELS: Record<string, string> = {
   // Conversation / orchestration.
+  tool: '执行操作',
   request_user_approval: '等待你的审批',
   request_user_input: '等待你补充信息',
   ask_user_choice: '等待你选择',
   request_human_takeover: '请求人工接管',
   dispatch_parallel_plan: '并行推进任务',
   propose_user_workflow: '创建自动化流程',
+  run_user_workflow: '试跑自动化流程',
   run_user_skill: '运行你的技能',
+  // Mastra built-in memory tools (camelCase & snake_case).
+  updateWorkingMemory: '更新个人画像',
+  update_working_memory: '更新个人画像',
+  workingMemory: '更新个人画像',
+  working_memory: '更新个人画像',
+  recallMemory: '检索长期记忆',
+  recall_memory: '检索长期记忆',
+  searchMemory: '检索长期记忆',
+  memory_search: '检索长期记忆',
+  recall: '检索长期记忆',
+  saveMemory: '保存记忆',
+  save_memory: '保存记忆',
   // Artifacts and spaces.
-  publish_artifact: '生成 Artifact',
+  publish_artifact: '生成交互卡片',
   publish_feed: '写入简报',
   publish_itinerary: '生成行程',
   upsert_goal: '更新目标进度',
   create_idea: '记录新想法',
-  // Search and knowledge.
+  // Search and knowledge (Mastra Knowledge read/write/pin tools).
   web_search: '搜索网页',
   knowledge_search: '检索个人知识库',
+  searchKnowledge: '检索个人知识库',
   knowledge_read: '读取知识文档',
+  readKnowledge: '读取知识文档',
+  knowledge_list: '浏览知识库目录',
+  listKnowledge: '浏览知识库目录',
+  knowledge_page: '编辑知识文档',
+  upsertKnowledge: '编辑知识文档',
+  knowledge_note: '记录知识笔记',
+  knowledge_pin: '置顶关键知识',
   // Deterministic arithmetic.
   calculate: '计算数值',
   // Location / weather / itinerary.
   resolve_location: '解析位置',
   search_nearby_places: '搜索附近地点',
   estimate_route: '估算路线',
-  local_weather: '读取本地天气',
+  local_weather: '查询本地天气',
   resolve_place: '解析地点',
   plan_leg: '规划路段',
   plan_trip: '规划行程',
   save_place: '保存地点',
   list_saved_places: '读取已保存地点',
   search_along_route: '沿路线搜索',
-  // Sandbox MCP.
+  // Sub-agents (full names & short lane aliases used in workflow steps).
+  research: '深度调研',
+  builder: '构建内容',
+  finance: '财务分析',
+  android: '操作手机',
+  researchSubAgent: '深度调研',
+  'agent-researchSubAgent': '深度调研',
+  'research-sub-agent': '深度调研',
+  builderSubAgent: '构建内容',
+  'agent-builderSubAgent': '构建内容',
+  'builder-sub-agent': '构建内容',
+  financeSubAgent: '财务分析',
+  'agent-financeSubAgent': '财务分析',
+  'finance-sub-agent': '财务分析',
+  androidSubAgent: '操作手机',
+  'agent-androidSubAgent': '操作手机',
+  'android-sub-agent': '操作手机',
+  itineraryAgent: '规划行程',
+  'agent-itineraryAgent': '规划行程',
+  'itinerary-agent': '规划行程',
+  // Sandbox MCP (supervisor read-only + sub-agent full suite).
   sandbox_sandbox_get_context: '读取沙盒环境',
   sandbox_sandbox_get_packages: '查看可用工具',
   sandbox_sandbox_load_skill: '加载技能',
   sandbox_sandbox_convert_to_markdown: '转换文档',
+  sandbox_sandbox_execute_bash: '执行命令行',
+  sandbox_sandbox_execute_code: '运行代码',
+  sandbox_sandbox_file_operations: '读写沙盒文件',
+  sandbox_sandbox_str_replace_editor: '编辑文件',
   sandbox_browser_get_text: '读取网页文本',
   sandbox_browser_get_markdown: '读取网页内容',
   sandbox_browser_get_info: '查看网页信息',
+  sandbox_browser_navigate: '打开网页',
+  sandbox_browser_click: '点击网页元素',
+  sandbox_browser_type: '输入网页内容',
+  sandbox_browser_scroll: '滚动网页',
+  sandbox_browser_screenshot: '截取网页画面',
+  sandbox_browser_gui_execute_action: '操作云端浏览器',
+  sandbox_file_read: '读取文件',
+  sandbox_file_write: '写入文件',
+  sandbox_file_list: '列出文件',
+  sandbox_shell_exec: '执行命令',
+  sandbox_jupyter_execute: '运行数据分析',
+  sandbox_markitdown_convert: '解析文档',
   // Device bridge.
   call_android_device: '调用手机能力',
   'device.get_device_status': '读取设备状态',
   'device.get_current_city': '获取当前城市',
   'device.get_precise_location': '获取精确位置',
+  'device.get_location_snapshot': '获取当前位置',
+  'device.get_motion_status': '读取运动状态',
   'device.location_diagnostics': '定位诊断',
   'device.read_health_summary': '读取健康摘要',
   'device.schedule_local_reminder': '设置本地提醒',
@@ -316,8 +378,76 @@ const TOOL_LABELS: Record<string, string> = {
   'device.android_permission_status': '检查权限状态',
 };
 
+const LOWER_TOOL_LABELS: Record<string, string> = Object.fromEntries(
+  Object.entries(TOOL_LABELS).map(([key, label]) => [key.toLowerCase(), label]),
+);
+
 export function toolLabel(name: string): string {
-  return TOOL_LABELS[name] ?? TOOL_LABELS[name.toLowerCase()] ?? name;
+  const value = (name ?? '').trim();
+  if (!value) return '执行操作';
+
+  const mapped = TOOL_LABELS[value] ?? LOWER_TOOL_LABELS[value.toLowerCase()];
+  if (mapped) return mapped;
+
+  // Already contains Chinese — pass through untouched.
+  if (/[\u4e00-\u9fff]/.test(value)) return value;
+
+  // Semantic family fallback so raw English identifiers (camelCase, snake_case,
+  // unknown MCP tools) never leak into the user's chat pills.
+  const lower = value.toLowerCase();
+  if (lower.includes('workingmemory') || lower.includes('working_memory')) return '更新个人画像';
+  if (lower.includes('memory') || lower.includes('recall')) return '读写个人记忆';
+  if (lower.includes('knowledge')) return '检索个人知识库';
+  if (lower.includes('browser')) return '浏览器操作';
+  if (lower.includes('calendar')) return '处理日程';
+  if (lower.includes('weather')) return '查询天气';
+  if (lower.includes('location') || lower.includes('place') || lower.includes('route') || lower.includes('trip')) {
+    return '位置与行程';
+  }
+  if (lower.includes('contact') || lower.includes('sms') || lower.includes('call')) return '通信与联系人';
+  if (lower.includes('alarm') || lower.includes('reminder') || lower.includes('timer')) return '提醒与闹钟';
+  if (lower.includes('health') || lower.includes('motion')) return '读取健康与运动';
+  if (lower.includes('search') || lower.includes('web') || lower.includes('fetch')) return '搜索网页';
+  if (lower.includes('bash') || lower.includes('shell') || lower.includes('code') || lower.includes('exec') || lower.includes('jupyter')) {
+    return '运行沙盒任务';
+  }
+  if (lower.includes('file') || lower.includes('editor') || lower.includes('markdown')) return '处理文件';
+  if (lower.startsWith('sandbox_')) return '沙盒操作';
+  if (lower.startsWith('device.')) return '调用手机能力';
+  if (lower.includes('agent')) return '协同子助理';
+  return '执行操作';
+}
+
+type ResolvedToolMeta = { toolName: string; label: string };
+
+/**
+ * Unwraps `call_android_device({ tool: 'device.xxx' })` into the real device
+ * capability name & Chinese label, caching by `toolCallId` so the terminal
+ * `tool-result` / `tool-error` frame keeps the exact same specific label.
+ */
+function resolveToolMeta(
+  rawToolName: string,
+  payload: Record<string, unknown> | undefined,
+  toolCallId: string,
+  cache?: Map<string, ResolvedToolMeta>,
+): ResolvedToolMeta {
+  if (toolCallId && cache?.has(toolCallId)) {
+    return cache.get(toolCallId)!;
+  }
+  const args = (payload?.args ?? payload?.input) as Record<string, unknown> | undefined;
+  const subTool =
+    rawToolName === 'call_android_device' && typeof args?.tool === 'string' && args.tool.trim()
+      ? args.tool.trim()
+      : null;
+  const resolvedToolName = subTool ?? rawToolName;
+  const meta: ResolvedToolMeta = {
+    toolName: resolvedToolName,
+    label: toolLabel(resolvedToolName),
+  };
+  if (toolCallId && cache) {
+    cache.set(toolCallId, meta);
+  }
+  return meta;
 }
 
 type MastraChunk = {
@@ -335,7 +465,11 @@ type MastraChunk = {
  * A tool may return `{ __uiSurface, payload }` to request a rich card; that
  * envelope becomes a `data-*` part so `useChat()` can render it inline.
  */
-export function translateChunk(chunk: MastraChunk, textId: string): Array<Record<string, unknown>> {
+export function translateChunk(
+  chunk: MastraChunk,
+  textId: string,
+  toolMetaCache?: Map<string, ResolvedToolMeta>,
+): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
 
   switch (chunk.type) {
@@ -349,22 +483,26 @@ export function translateChunk(chunk: MastraChunk, textId: string): Array<Record
       break;
 
     case 'tool-call': {
-      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
+      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
       out.push({
         type: 'data-tool-progress',
-        data: { toolCallId, toolName, label: toolLabel(toolName), status: 'running' },
+        data: { toolCallId, toolName: meta.toolName, label: meta.label, status: 'running' },
       });
       break;
     }
 
     case 'tool-result': {
-      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
-      const result = chunk.payload?.result as Record<string, unknown> | undefined;
+      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+      const result = (chunk.payload?.result ?? chunk.payload?.output) as
+        | Record<string, unknown>
+        | undefined;
       out.push({
         type: 'data-tool-progress',
-        data: { toolCallId, toolName, label: toolLabel(toolName), status: 'done' },
+        data: { toolCallId, toolName: meta.toolName, label: meta.label, status: 'done' },
       });
 
       const surface = result?.__uiSurface;
@@ -386,15 +524,16 @@ export function translateChunk(chunk: MastraChunk, textId: string): Array<Record
 
     case 'tool-error':
     case 'tool-output-denied': {
-      const toolName = String(chunk.payload?.toolName ?? 'tool');
+      const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
+      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
       const error = chunk.payload?.error;
       out.push({
         type: 'data-tool-progress',
         data: {
           toolCallId,
-          toolName,
-          label: toolLabel(toolName),
+          toolName: meta.toolName,
+          label: meta.label,
           status: 'error',
           error: error instanceof Error ? error.message : String(error ?? '执行失败'),
         },
@@ -453,6 +592,93 @@ class MessageAssembler {
       .map((part) => String(part.text ?? ''))
       .join('');
   }
+
+  /** Live text including buffered deltas before `text-end` is flushed. */
+  currentText(): string {
+    return `${this.text()}${this.textBuffer}`;
+  }
+}
+
+/**
+ * Tool-free, memory-free fallback synthesizer.
+ *
+ * Some OpenAI-compatible models finish with `finishReason: 'stop'` and zero
+ * text right after a tool call (especially `updateWorkingMemory` or device
+ * lookups), or stop after hitting a loop/step guard. Streaming a single
+ * tool-free completion from the collected tool outcomes guarantees the user
+ * never gets left staring at a silent tool pill.
+ */
+const replySynthesizerAgent = new Agent({
+  id: 'muse-reply-synthesizer',
+  name: 'Muse Reply Synthesizer',
+  description: 'Produces a natural Chinese response when the main turn ends silently after tool calls.',
+  instructions: `你是 Muse，用户的专属个人 AI 助理（温暖、干练、像靠谱的朋友，结论先行）。
+刚才已经完成了本轮工具调用，请你直接基于用户的原始消息和下面给出的工具执行结果，用自然、简洁、有温度的中文回复用户：
+1. 先直接给出结论或确认已办妥的事，不要编造工具结果里没有的事实；如果工具失败或权限缺失，如实说明原因与解决办法。
+2. 像贴心管家一样往前多想半步：如果存在显而易见的下一步行动或需要确认的细节，在结尾顺带给出一句具体的下一步提议或 1 个轻量追问。
+3. 严禁提及“主模型未回复”“工具返回 JSON”等系统内部措辞，就像正常自然对话一样直接回答。`,
+  model: defaultModel,
+});
+
+type ToolOutcome = {
+  toolName: string;
+  label: string;
+  ok: boolean;
+  summary: string;
+};
+
+function summarizeToolPayload(raw: unknown): string {
+  if (raw === undefined || raw === null) return '已完成';
+  if (typeof raw === 'string') return raw.trim().slice(0, 500) || '已完成';
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.__uiSurface === 'string') {
+      const payload = (obj.payload ?? {}) as Record<string, unknown>;
+      const title = typeof payload.title === 'string' ? payload.title : '';
+      return `已生成卡片(${obj.__uiSurface})${title ? `：${title}` : ''}`;
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      const extra =
+        obj.data !== undefined && obj.data !== null
+          ? ` | ${JSON.stringify(obj.data).slice(0, 420)}`
+          : '';
+      return `${obj.message.trim()}${extra}`.slice(0, 600);
+    }
+    if (typeof obj.summary === 'string' && obj.summary.trim()) {
+      return obj.summary.trim().slice(0, 600);
+    }
+    try {
+      return JSON.stringify(raw).slice(0, 600);
+    } catch {
+      return '已完成';
+    }
+  }
+  return String(raw).slice(0, 500);
+}
+
+function buildDeterministicPostToolFallback(outcomes: ToolOutcome[]): string {
+  if (outcomes.length === 0) {
+    return '收到啦，刚才处理时稍微卡顿了一下。你可以再告诉我具体想先处理哪件事，我马上接着帮你办。';
+  }
+  const onlyWorkingMemory = outcomes.every(
+    (item) =>
+      item.toolName === 'updateWorkingMemory' ||
+      item.toolName === 'update_working_memory' ||
+      item.label === '更新个人画像',
+  );
+  if (onlyWorkingMemory) {
+    return '好呀，我已经帮你记下来了。接下来还有什么需要我帮你查一下或者提前安排的吗？';
+  }
+  const failed = outcomes.filter((item) => !item.ok);
+  if (failed.length === outcomes.length) {
+    const first = failed[0];
+    return `刚才尝试「${first.label}」时没有成功（${first.summary}）。要我换个方式重试，还是先带你检查一下相关设置？`;
+  }
+  const lines = outcomes.slice(-3).map((item) => {
+    const brief = item.summary.length > 120 ? `${item.summary.slice(0, 120)}…` : item.summary;
+    return `- ${item.label}：${item.ok ? brief : `未成功（${brief}）`}`;
+  });
+  return `已经帮你查好了：\n${lines.join('\n')}\n\n需要我基于这个结果继续帮你安排下一步吗？`;
 }
 
 /**
@@ -657,6 +883,28 @@ export async function chatStreamHandler(c: Context) {
         // Gives the memory retriever the current question to score against.
         requestContext.set('memoryQuery', prompt);
 
+        const toolMetaCache = new Map<string, ResolvedToolMeta>();
+        const toolOutcomes: ToolOutcome[] = [];
+        let emittedWaitingCard = false;
+        let forceFinalProse = false;
+        let hasStreamError = false;
+
+        const emitTextDelta = (delta: string) => {
+          if (!delta) return;
+          const part = { type: 'text-delta', id: textId, delta };
+          if (streamOpen) {
+            try {
+              writer.write(part as never);
+            } catch (writeError) {
+              streamOpen = false;
+              console.warn('[chatStream] SSE client gone; finishing server-side', writeError);
+            }
+          }
+          assembler.push(part);
+          pendingText += delta;
+          startFlushTimer();
+        };
+
         const modelInput = buildModelInput(prompt, await imagePartsPromise);
         const result = await agent.stream(modelInput as never, {
           memory: { thread: threadId, resource: resourceId },
@@ -664,12 +912,12 @@ export async function chatStreamHandler(c: Context) {
           maxSteps: limits.maxSteps,
           model: route.model,
           abortSignal: run.controller.signal,
-          // The last step must produce prose, not another tool call. Writing
-          // tasks (作文/文案) used to burn every step on sandbox calls and end
-          // with an empty text bubble; forcing toolChoice none guarantees the
-          // final turn is an answer.
+          // Guarantee the final step — or any step after a loop-guard block —
+          // cannot invoke another tool and must produce natural prose.
           prepareStep: ({ stepNumber }: { stepNumber: number }) =>
-            stepNumber >= limits.maxSteps - 1 ? { toolChoice: 'none' as const } : undefined,
+            forceFinalProse || stepNumber >= limits.maxSteps - 1
+              ? { toolChoice: 'none' as const }
+              : undefined,
           // These system blocks ride immediately before the user turn: they
           // change per turn, so keeping them out of the system prompt is what
           // preserves the provider's cached prefix.
@@ -711,21 +959,32 @@ export async function chatStreamHandler(c: Context) {
             }
             return injected.length > 0 ? injected : undefined;
           })(),
-          // Step guard: stop retrying, and force a summary on the last step
-          // instead of ending with a half-finished tool loop.
-          onIterationComplete: ({ iteration, toolCalls }: { iteration: number; toolCalls: Array<{ name: string; args: Record<string, unknown> }> }) => {
+          // Step guard: stop retrying and force a prose wrap-up on the next
+          // step instead of ending silently mid-loop.
+          onIterationComplete: ({
+            iteration,
+            toolCalls,
+          }: {
+            iteration: number;
+            toolCalls: Array<{ name: string; args: Record<string, unknown> }>;
+          }) => {
             for (const call of toolCalls) {
               const verdict = loopGuard.beforeToolCall(call.name, call.args);
               if (verdict.blocked) {
+                forceFinalProse = true;
                 return { continue: false, feedback: verdict.reason };
               }
             }
 
-            if (iteration >= limits.maxSteps - 1) {
+            // `iteration` is 1-based (`steps.length`). When the penultimate step
+            // just executed a tool, grant the final step with `toolChoice: 'none'`
+            // so the model always writes a prose answer instead of getting cut off.
+            if (iteration >= limits.maxSteps - 1 && toolCalls.length > 0) {
+              forceFinalProse = true;
               return {
-                continue: false,
+                continue: true,
                 feedback:
-                  '已达本次任务最大工具步数，请立即基于现有结果向用户汇报进展，或明确指出需要人工协助的地方。',
+                  '已达本次任务工具调用上限，禁止再调用任何工具。请立即基于现有结果向用户清晰汇报，并顺带给出下一步建议或需要确认的问题。',
               };
             }
             return undefined;
@@ -754,15 +1013,49 @@ export async function chatStreamHandler(c: Context) {
           }
 
           if (chunk.type === 'tool-result') {
-            const toolName = String(chunk.payload?.toolName ?? 'tool');
-            toolSequence.push(toolName);
-            loopGuard.recordToolResult(toolName, true);
+            const rawToolName = String(chunk.payload?.toolName ?? 'tool');
+            const toolCallId = String(chunk.payload?.toolCallId ?? '');
+            const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+            const rawResult = chunk.payload?.result ?? chunk.payload?.output;
+            toolSequence.push(meta.toolName);
+            loopGuard.recordToolResult(rawToolName, true);
+            const ok =
+              typeof rawResult === 'object' && rawResult !== null && 'ok' in rawResult
+                ? Boolean((rawResult as { ok?: unknown }).ok)
+                : true;
+            toolOutcomes.push({
+              toolName: meta.toolName,
+              label: meta.label,
+              ok,
+              summary: summarizeToolPayload(rawResult),
+            });
           }
-          if (chunk.type === 'tool-error') {
-            loopGuard.recordToolResult(String(chunk.payload?.toolName ?? 'tool'), false);
+          if (chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
+            const rawToolName = String(chunk.payload?.toolName ?? 'tool');
+            const toolCallId = String(chunk.payload?.toolCallId ?? '');
+            const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+            const err = chunk.payload?.error;
+            loopGuard.recordToolResult(rawToolName, false);
+            toolOutcomes.push({
+              toolName: meta.toolName,
+              label: meta.label,
+              ok: false,
+              summary: err instanceof Error ? err.message : String(err ?? '执行失败'),
+            });
           }
 
-          for (const part of translateChunk(chunk, textId)) {
+          for (const part of translateChunk(chunk, textId, toolMetaCache)) {
+            if (
+              part.type === 'data-choice-card' ||
+              part.type === 'data-input-card' ||
+              part.type === 'data-takeover-card' ||
+              part.type === 'data-approval-request' ||
+              part.type === 'data-workflow-proposal'
+            ) {
+              emittedWaitingCard = true;
+            }
+            if (part.type === 'error') hasStreamError = true;
+
             // A closed HTTP stream must not abort generation: the user may have
             // backgrounded the app, and the reply still has to reach the DB and
             // the WebSocket. Once the first write fails we stop trying, but keep
@@ -804,6 +1097,61 @@ export async function chatStreamHandler(c: Context) {
               flushPendingText();
               persistChunk(part);
             }
+          }
+        }
+
+        // Guaranteed post-tool prose synthesis: if the agent ran tools (or
+        // ended with zero text) without emitting a waiting interactive card,
+        // synthesize a natural Chinese reply so the user never faces silence.
+        const currentProse = assembler.currentText().replace(/\[emotion:\d+\]/g, '').trim();
+        if (!currentProse && !emittedWaitingCard && !hasStreamError && !run.controller.signal.aborted) {
+          console.warn(
+            `[chatStream] empty prose after ${toolOutcomes.length} tool call(s) (tier=${run.tier}); synthesizing reply`,
+          );
+          setChatTaskPhase('thinking', '整理回复中…');
+          let recovered = false;
+
+          if (toolOutcomes.length > 0) {
+            try {
+              const outcomesBlock = toolOutcomes
+                .map(
+                  (item, index) =>
+                    `${index + 1}. [${item.label}]（${item.ok ? '成功' : '失败'}）：${item.summary}`,
+                )
+                .join('\n');
+              const synthPrompt = [
+                `用户刚才说：${prompt}`,
+                '',
+                '本轮工具执行结果：',
+                outcomesBlock,
+                profileAskHint ? `\n补充提醒：${profileAskHint}` : '',
+                '',
+                '请直接向用户输出自然、完整的中文回复，并在合适时顺手给出 1 个具体的下一步建议或追问。',
+              ].join('\n');
+
+              const synthStream = await replySynthesizerAgent.stream(synthPrompt, {
+                maxSteps: 1,
+                model: defaultModel,
+                abortSignal: run.controller.signal,
+              } as never);
+
+              for await (const synthChunk of synthStream.fullStream as AsyncIterable<MastraChunk>) {
+                if (synthChunk.type === 'text-delta') {
+                  const delta =
+                    (synthChunk.payload?.text as string | undefined) ?? synthChunk.textDelta;
+                  if (delta) {
+                    emitTextDelta(delta);
+                    if (delta.trim()) recovered = true;
+                  }
+                }
+              }
+            } catch (synthError) {
+              console.warn('[chatStream] post-tool synthesis failed; using fallback', synthError);
+            }
+          }
+
+          if (!recovered && !run.controller.signal.aborted) {
+            emitTextDelta(buildDeterministicPostToolFallback(toolOutcomes));
           }
         }
       } catch (error) {

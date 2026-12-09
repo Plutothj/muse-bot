@@ -18,27 +18,127 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const CATEGORY_ORDER = ['identity', 'preference', 'relationship', 'habit', 'project'] as const;
 
+const FACT_KEY_LABELS: Record<string, string> = {
+  display_name: '称呼',
+  name: '称呼',
+  nickname: '昵称',
+  gender: '性别',
+  age: '年龄',
+  age_range: '年龄段',
+  height_cm: '身高',
+  weight_kg: '体重',
+  home_city: '常住城市',
+  city: '常住城市',
+  work_location: '常去地点',
+  office_location: '公司地点',
+  home_address: '家庭住址',
+  occupation: '职业',
+  job: '职业',
+  company: '所在公司',
+  wake_time: '起床时间',
+  sleep_time: '就寝时间',
+  schedule: '作息习惯',
+  commute_mode: '通勤方式',
+  commute: '通勤方式',
+  exercise_habit: '运动习惯',
+  diet_preference: '饮食偏好',
+  diet: '饮食偏好',
+  food_allergy: '饮食忌口',
+  coffee_pref: '咖啡偏好',
+  coffee_flavor: '咖啡口味',
+  drink_pref: '饮品偏好',
+  airline_pref: '常乘航司',
+  hotel_pref: '酒店偏好',
+  travel_pref: '出行偏好',
+  communication_style: '沟通偏好',
+  tone_pref: '语气偏好',
+  language_pref: '语言偏好',
+  reminder_pref: '提醒偏好',
+  hobby: '兴趣爱好',
+  hobbies: '兴趣爱好',
+  pet: '宠物',
+  family: '家人情况',
+  partner: '伴侣',
+  current_project: '当前项目',
+  goal: '长期目标',
+};
+
+/** Turns a snake_case / prefixed factKey into a clean Chinese label. */
+export function humanizeFactKey(factKey: string, category?: string): string {
+  const raw = (factKey ?? '').trim();
+  if (!raw) return CATEGORY_LABELS[category ?? ''] ?? '个人记忆';
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+
+  const lower = raw.toLowerCase();
+  if (FACT_KEY_LABELS[lower]) return FACT_KEY_LABELS[lower];
+  if (lower.startsWith('place:')) {
+    const tag = lower.slice('place:'.length);
+    if (tag === 'home') return '常去地点 · 家';
+    if (tag === 'office' || tag === 'work') return '常去地点 · 公司';
+    if (tag === 'gym') return '常去地点 · 健身房';
+    return '常去地点';
+  }
+  if (lower.includes('coffee') || lower.includes('tea') || lower.includes('drink')) return '饮品偏好';
+  if (lower.includes('food') || lower.includes('diet') || lower.includes('eat')) return '饮食偏好';
+  if (lower.includes('sleep') || lower.includes('wake')) return '作息习惯';
+  if (lower.includes('commute') || lower.includes('transit')) return '通勤方式';
+  if (lower.includes('city') || lower.includes('location') || lower.includes('address')) return '常住与地点';
+  if (lower.includes('work') || lower.includes('job') || lower.includes('career')) return '工作与职业';
+  if (lower.includes('project')) return '当前项目';
+  if (lower.includes('health') || lower.includes('exercise') || lower.includes('sport') || lower.includes('run')) {
+    return '运动与健康';
+  }
+  if (lower.includes('contact') || lower.includes('family') || lower.includes('friend')) return '重要关系';
+  if (lower.includes('pref') || lower.includes('like') || lower.includes('favorite')) return '个人偏好';
+  return CATEGORY_LABELS[category ?? ''] ?? '个人记忆';
+}
+
+/** Strips raw Markdown syntax and duplicate `标签：` prefixes from fact content. */
+export function formatFactContent(content: string, label?: string): string {
+  let cleaned = (content ?? '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/^[-*•]\s*/, '')
+    .trim();
+  if (label) {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleaned = cleaned.replace(new RegExp(`^${escaped}\\s*[:：]\\s*`), '').trim();
+  }
+  return cleaned;
+}
+
 function renderFacts(facts: MemoryFact[]): string {
   const lines: string[] = ['# MEMORY.md', '', '> 由 Muse 自动整理；你可以直接编辑，编辑后会作为最高可信度记忆。', ''];
 
   // A fact with blank content is not a fact. These rows survive when the user
   // clears a slot — deleting 常驻地 leaves home_city holding an empty string.
-  // Rendering it produced "- **home_city**：（私密 · 已确认）", i.e. an empty
-  // value tagged as confirmed, and the agent filled that gap with whatever stale
-  // city the context snapshot still carried.
   const present = facts.filter((fact) => fact.content.trim().length > 0);
+  const renderedIds = new Set<string>();
 
   for (const category of CATEGORY_ORDER) {
     const group = present.filter((fact) => fact.category === category);
     if (group.length === 0) continue;
     lines.push(`## ${CATEGORY_LABELS[category]}`, '');
     for (const fact of group) {
+      renderedIds.add(fact.id);
+      const label = humanizeFactKey(fact.factKey, fact.category);
+      const body = formatFactContent(fact.content, label) || fact.content.trim();
       const tags: string[] = [];
       if (fact.visibility === 'private') tags.push('私密');
       if (fact.confidence >= 0.85) tags.push('已确认');
       else if (fact.confidence < 0.7) tags.push('待确认');
       const suffix = tags.length > 0 ? `  _(${tags.join(' · ')})_` : '';
-      lines.push(`- **${fact.factKey}**：${fact.content}${suffix}`);
+      lines.push(`- **${label}**：${body}${suffix}`);
+    }
+    lines.push('');
+  }
+
+  const others = present.filter((fact) => !renderedIds.has(fact.id));
+  if (others.length > 0) {
+    lines.push('## 其他记忆', '');
+    for (const fact of others) {
+      const label = humanizeFactKey(fact.factKey, fact.category);
+      const body = formatFactContent(fact.content, label) || fact.content.trim();
+      lines.push(`- **${label}**：${body}`);
     }
     lines.push('');
   }
@@ -69,7 +169,7 @@ function renderUser(episodes: MemoryEpisode[], facts: MemoryFact[]): string {
   const identity = facts.filter((fact) => fact.category === 'identity' || fact.category === 'project');
   if (identity.length > 0) {
     lines.push('', '## 关键背景', '');
-    for (const fact of identity) lines.push(`- ${fact.content}`);
+    for (const fact of identity) lines.push(`- ${formatFactContent(fact.content)}`);
   }
 
   lines.push('');
@@ -92,7 +192,7 @@ function renderSoul(facts: MemoryFact[]): string {
   if (preferences.length === 0) {
     lines.push('- 默认温暖、干练、结论先行；不确定时先问一次。');
   } else {
-    for (const fact of preferences) lines.push(`- ${fact.content}`);
+    for (const fact of preferences) lines.push(`- ${formatFactContent(fact.content)}`);
   }
 
   const privateCount = facts.filter((fact) => fact.visibility === 'private').length;

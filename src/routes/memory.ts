@@ -3,9 +3,11 @@ import type { HonoBindings, HonoVariables } from '@mastra/hono';
 
 import {
   MEMORY_FILE_NAMES,
-  deleteFact,
+  deleteEpisodes,
+  getFact,
   listFacts,
   listMemoryFiles,
+  listRecentEpisodes,
   readMemoryFile,
   resetMemory,
   updateFact,
@@ -13,10 +15,16 @@ import {
 } from '../storage/memory.js';
 import type { MemoryFactCategory } from '../types/memory.js';
 import { applyUserEdit, extractMemory, forgetFactById } from '../services/memoryExtractor.js';
+import { formatFactContent, humanizeFactKey } from '../services/memoryFiles.js';
 import { containsSecret } from '../services/memorySafety.js';
 import { parseMemoryArchive } from '../services/memoryImport.js';
 import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
-import { buildProfileSummary, PROFILE_FIELDS } from '../services/userProfile.js';
+import {
+  buildProfileSummary,
+  clearWorkingMemoryBlock,
+  PROFILE_FIELDS,
+  syncWorkingMemoryField,
+} from '../services/userProfile.js';
 
 const memory = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
 
@@ -28,13 +36,20 @@ const CATEGORIES: MemoryFactCategory[] = [
   'project',
 ];
 
+function presentFact<T extends { factKey: string; category: string; content: string }>(fact: T) {
+  const label = humanizeFactKey(fact.factKey, fact.category);
+  const displayContent = formatFactContent(fact.content, label) || fact.content.trim();
+  return { ...fact, label, displayContent };
+}
+
 /** Facts grouped by category, for the visual card mode. */
 memory.get('/facts', async (c) => {
   const category = c.req.query('category') as MemoryFactCategory | undefined;
   if (category && !CATEGORIES.includes(category)) {
     return c.json({ error: `category must be one of ${CATEGORIES.join(', ')}` }, 400);
   }
-  return c.json({ items: await listFacts({ category }), categories: CATEGORIES });
+  const rows = (await listFacts({ category })).filter((fact) => fact.content.trim().length > 0);
+  return c.json({ items: rows.map(presentFact), categories: CATEGORIES });
 });
 
 memory.post('/facts', async (c) => {
@@ -56,10 +71,13 @@ memory.post('/facts', async (c) => {
       category: body.category,
       visibility: body.visibility,
     });
+    const label = humanizeFactKey(body.factKey, body.category);
+    await syncWorkingMemoryField(body.factKey, formatFactContent(body.content, label));
   } catch (error) {
     return c.json({ error: error instanceof Error ? error.message : '保存失败' }, 400);
   }
-  return c.json({ ok: true, items: await listFacts() }, 201);
+  const rows = (await listFacts()).filter((fact) => fact.content.trim().length > 0);
+  return c.json({ ok: true, items: rows.map(presentFact) }, 201);
 });
 
 memory.patch('/facts/:id', async (c) => {
@@ -80,13 +98,37 @@ memory.patch('/facts/:id', async (c) => {
     confidence: 1,
   } as never);
   if (!updated) return c.json({ error: 'fact not found' }, 404);
+  if (body.content !== undefined) {
+    const label = humanizeFactKey(updated.factKey, updated.category);
+    await syncWorkingMemoryField(updated.factKey, formatFactContent(body.content, label));
+  }
   void rebuildMemoryMirrors().catch(() => undefined);
-  return c.json(updated);
+  return c.json(presentFact(updated));
 });
 
 memory.delete('/facts/:id', async (c) => {
+  const existing = await getFact(c.req.param('id'));
   const removed = await forgetFactById(c.req.param('id'));
   if (!removed) return c.json({ error: 'fact not found' }, 404);
+  if (existing) {
+    await syncWorkingMemoryField(existing.factKey, null);
+  }
+  void rebuildMemoryMirrors().catch(() => undefined);
+  return c.body(null, 204);
+});
+
+/** Recent dated memory episodes so users can inspect and prune remembered events. */
+memory.get('/episodes', async (c) => {
+  const days = Math.min(90, Math.max(1, Number(c.req.query('days') ?? 30) || 30));
+  const limit = Math.min(50, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+  const items = await listRecentEpisodes({ days, limit });
+  return c.json({ items });
+});
+
+memory.delete('/episodes/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!id) return c.json({ error: 'id is required' }, 400);
+  await deleteEpisodes([id]);
   void rebuildMemoryMirrors().catch(() => undefined);
   return c.body(null, 204);
 });
@@ -219,8 +261,50 @@ memory.get('/profile', async (c) => {
   });
 });
 
+/** Updates a single profile slot across both WorkingMemory and memory_facts. */
+memory.patch('/profile/:key', async (c) => {
+  const key = c.req.param('key');
+  const field = PROFILE_FIELDS.find((item) => item.key === key);
+  if (!field) return c.json({ error: 'unknown profile field' }, 400);
+
+  const body = await c.req.json<{ value?: string }>().catch(() => ({}) as { value?: string });
+  const value = (body.value ?? '').trim();
+  if (!value) return c.json({ error: 'value is required' }, 400);
+  if (containsSecret(value)) {
+    return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+  }
+
+  await applyUserEdit({
+    factKey: key,
+    content: value,
+    category: field.category,
+    visibility: 'private',
+  });
+  await syncWorkingMemoryField(key, value);
+  void rebuildMemoryMirrors().catch(() => undefined);
+  return c.json({ ok: true, key, value });
+});
+
+/** Clears a single profile slot from both WorkingMemory and memory_facts. */
+memory.delete('/profile/:key', async (c) => {
+  const key = c.req.param('key');
+  const field = PROFILE_FIELDS.find((item) => item.key === key);
+  if (!field) return c.json({ error: 'unknown profile field' }, 400);
+
+  const facts = await listFacts();
+  for (const fact of facts) {
+    if (fact.factKey === key) {
+      await forgetFactById(fact.id);
+    }
+  }
+  await syncWorkingMemoryField(key, null);
+  void rebuildMemoryMirrors().catch(() => undefined);
+  return c.body(null, 204);
+});
+
 memory.post('/reset', async (c) => {
   await resetMemory();
+  await clearWorkingMemoryBlock();
   await rebuildMemoryMirrors();
   return c.json({ ok: true });
 });

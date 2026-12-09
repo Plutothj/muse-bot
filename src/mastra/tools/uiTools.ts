@@ -22,7 +22,7 @@ import { isHighRiskApproval } from '../../services/approvalRisk.js';
 import { createInteraction } from '../../storage/interactions.js';
 import { notifyAll } from '../../storage/events.js';
 import { publishParallelPlan, planFromInput } from '../../services/parallelPlan.js';
-import { createWorkflowFromProposal } from '../../services/workflowRunner.js';
+import { createWorkflowFromProposal, runWorkflow as executeUserWorkflow, workflowOverview } from '../../services/workflowRunner.js';
 import { recordAction } from '../../services/rollbackEngine.js';
 import { getArtifactRow } from '../../storage/spaces.js';
 
@@ -584,6 +584,51 @@ export const requestHumanTakeover = createTool({
   },
 });
 
+/** Lets the agent trigger an enabled user workflow on demand (e.g. "先试跑一次"). */
+export const runUserWorkflowTool = createTool({
+  id: 'run_user_workflow',
+  description:
+    'Trigger an existing user automation workflow immediately (for example when the user asks to test-run a newly enabled workflow). Match by workflowId or name.',
+  inputSchema: z.object({
+    workflowId: z.string().optional().describe('Workflow id if known'),
+    nameQuery: z.string().optional().describe('Workflow title substring if id is not specified'),
+  }),
+  outputSchema: z.object({
+    ok: z.boolean(),
+    workflowId: z.string().optional(),
+    name: z.string().optional(),
+    message: z.string(),
+  }),
+  execute: async (input) => {
+    const list = await workflowOverview();
+    const target = input.workflowId
+      ? list.find((item) => item.id === input.workflowId)
+      : input.nameQuery
+        ? list.find((item) => item.name.includes(input.nameQuery!))
+        : list[0];
+    if (!target) {
+      return { ok: false, message: '没有找到对应的自动化工作流。' };
+    }
+    if (!target.enabled) {
+      return {
+        ok: false,
+        workflowId: target.id,
+        name: target.name,
+        message: `工作流「${target.name}」目前处于未启用状态，请先在卡片或自动化列表里开启。`,
+      };
+    }
+    void executeUserWorkflow({ workflowId: target.id, reason: 'manual' }).catch((error) =>
+      console.warn(`[uiTools] manual workflow run failed: ${target.id}`, error),
+    );
+    return {
+      ok: true,
+      workflowId: target.id,
+      name: target.name,
+      message: `已启动自动化工作流「${target.name}」试跑，结果完成后会按配置输出。`,
+    };
+  },
+});
+
 export const uiTools = {
   request_user_approval: requestUserApproval,
   // Zero-risk interaction: a tappable choice instead of typed disambiguation.
@@ -598,5 +643,6 @@ export const uiTools = {
   publish_feed: publishFeed,
   dispatch_parallel_plan: dispatchParallelPlan,
   propose_user_workflow: proposeUserWorkflow,
+  run_user_workflow: runUserWorkflowTool,
   run_user_skill: runUserSkill,
 };

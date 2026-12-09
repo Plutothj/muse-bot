@@ -153,17 +153,24 @@ export function latestMemorySummary(): string {
 export const MIN_WORKFLOW_INTERVAL_MINUTES = 15;
 
 /**
- * Validates a cron expression and reports the gap between consecutive runs.
- * `null` means the expression cannot be parsed at all.
+ * Validates a cron expression and reports the gap between consecutive runs
+ * along with the next scheduled run time. `null` means the expression cannot
+ * be parsed at all.
  */
-export function inspectCronExpression(expr: string): { intervalMinutes: number } | null {
+export function inspectCronExpression(
+  expr: string,
+): { intervalMinutes: number; nextRunAt: string } | null {
   if (!expr.trim()) return null;
   try {
-    const probe = new Cron(expr, { paused: true });
+    const timezone = process.env.MUSE_TIMEZONE ?? 'Asia/Shanghai';
+    const probe = new Cron(expr, { paused: true, timezone });
     const runs = probe.nextRuns(2) as Date[];
     probe.stop();
     if (runs.length < 2 || !runs[0] || !runs[1]) return null;
-    return { intervalMinutes: (runs[1].getTime() - runs[0].getTime()) / 60_000 };
+    return {
+      intervalMinutes: (runs[1].getTime() - runs[0].getTime()) / 60_000,
+      nextRunAt: runs[0].toISOString(),
+    };
   } catch {
     return null;
   }

@@ -29,10 +29,12 @@ export type ActiveRun = {
  * ceiling. `heavy` covers multi-tool research and builder work.
  */
 export const TIER_LIMITS: Record<RunTier, { maxSteps: number; timeoutMs: number; maxTokens: number }> = {
-  fast: { maxSteps: 4, timeoutMs: 30_000, maxTokens: 20_000 },
-  standard: { maxSteps: 10, timeoutMs: 90_000, maxTokens: 50_000 },
-  heavy: { maxSteps: 15, timeoutMs: 180_000, maxTokens: 150_000 },
-  android: { maxSteps: 15, timeoutMs: 180_000, maxTokens: 150_000 },
+  // Fast turns can still invoke WorkingMemory (`updateWorkingMemory`) plus a
+  // lightweight lookup before answering, so 4 steps starved the final prose turn.
+  fast: { maxSteps: 6, timeoutMs: 40_000, maxTokens: 24_000 },
+  standard: { maxSteps: 12, timeoutMs: 90_000, maxTokens: 60_000 },
+  heavy: { maxSteps: 16, timeoutMs: 180_000, maxTokens: 150_000 },
+  android: { maxSteps: 16, timeoutMs: 180_000, maxTokens: 150_000 },
 };
 
 const activeRuns = new Map<string, ActiveRun>();
