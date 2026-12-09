@@ -115,11 +115,8 @@ this script.
   `TENCENT_TOKENHUB_API_KEY`;
 - generates `BOT_API_TOKEN`, `AIO_SANDBOX_API_KEY` and a MinIO root password when they are
   empty/placeholders, and stores them in `.env` (chmod 600);
-- builds and starts app + AIO Sandbox + MinIO (when its image is reachable), waits for
-  `/health`, then checks the public URL (nginx mode will warn until the block/certificate is
-  installed);
-- MinIO is optional: `--no-minio` (or an unreachable MinIO image) disables object storage and
-  uploads fall back to the AIO sandbox workspace, which is already persisted in a volume;
+- builds and starts app + AIO Sandbox + MinIO, waits for `/health`, then checks the public
+  URL (nginx mode will warn until the block/certificate is installed);
 - keeps SQLite state in the `app_data` volume, with `./deploy.sh --backup` for a
   stop-consistent snapshot and `./deploy.sh --logs` / `--down` for operations.
 
@@ -142,10 +139,6 @@ SANDBOX_IMAGE=ghcr.m.daocloud.io/agent-infra/sandbox:latest
 MINIO_IMAGE=docker.m.daocloud.io/minio/minio:latest
 CADDY_IMAGE=docker.m.daocloud.io/library/caddy:2-alpine
 ```
-
-If `docker manifest inspect` cannot reach the configured MinIO image, `deploy.sh` automatically
-switches to `--no-minio` behaviour and prints a warning; uploads still work through the sandbox
-workspace. Set `MINIO_IMAGE` to a reachable mirror to keep object storage/versioning.
 
 Alternatively configure Docker Hub mirrors once (edits `/etc/docker/daemon.json`, backs it
 up and restarts Docker):

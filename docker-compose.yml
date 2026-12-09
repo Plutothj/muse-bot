@@ -29,9 +29,7 @@ services:
       MUSE_TIMEZONE: ${MUSE_TIMEZONE:-Asia/Shanghai}
       # Test-only routes must never be reachable on the public domain.
       MUSE_TEST_ENDPOINTS: '0'
-      # Empty means object storage is disabled: uploads fall back to the AIO
-      # sandbox workspace. deploy.sh fills this only when MinIO is running.
-      MINIO_ENDPOINT: ${MUSE_MINIO_ENDPOINT:-}
+      MINIO_ENDPOINT: http://minio:9000
       MINIO_BUCKET: ${MINIO_BUCKET:-muse}
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-museadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-museadmin123}
@@ -48,6 +46,8 @@ services:
       MASTRA_DUCKDB_PATH: /app/data/mastra.duckdb
     depends_on:
       sandbox:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     volumes:
       - app_data:/app/data
@@ -88,9 +88,6 @@ services:
 
   minio:
     image: ${MINIO_IMAGE:-minio/minio:latest}
-    # Opt-in: uploads fall back to the sandbox workspace when this is not
-    # started, which keeps deploys working when the MinIO image is unreachable.
-    profiles: ["minio"]
     container_name: muse-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
