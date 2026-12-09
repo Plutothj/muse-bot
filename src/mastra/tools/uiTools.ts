@@ -18,6 +18,7 @@ import {
 import { pushToClients } from '../../services/serverPush.js';
 import { getAgentStatus, setPendingApprovalCount } from '../../services/agentStatus.js';
 import { isHighRiskApproval } from '../../services/approvalRisk.js';
+import { createInteraction } from '../../storage/interactions.js';
 import { notifyAll } from '../../storage/events.js';
 import { publishParallelPlan, planFromInput } from '../../services/parallelPlan.js';
 import { createWorkflowFromProposal } from '../../services/workflowRunner.js';
@@ -452,11 +453,15 @@ export const askUserChoice = createTool({
   }),
   outputSchema: surfaceOutput,
   execute: async (input, context) => {
+    const interactionId = `choice-${crypto.randomUUID()}`;
+    const threadId = threadFrom(context);
+    // Persisted so the answer can be recorded even if the card is tapped after a
+    // restart, and so `/interactions/:id/respond` has a row to arbitrate on.
+    await createInteraction({ id: interactionId, threadId, kind: 'choice' });
+
     return surface('choice', {
-      // The client echoes this id back so a card from an older turn can be told
-      // apart from the one currently on screen.
-      interactionId: `choice-${crypto.randomUUID()}`,
-      threadId: threadFrom(context),
+      interactionId,
+      threadId,
       title: input.title,
       subtitle: input.subtitle,
       mode: input.mode,
@@ -468,10 +473,102 @@ export const askUserChoice = createTool({
   },
 });
 
+/**
+ * A 1-3 field form, for what a choice card cannot express.
+ *
+ * "帮我规划周末亲子游" needs a headcount, a budget and a drive-time tolerance —
+ * three numbers the user would otherwise type as a sentence. Bounded at three
+ * fields on purpose: a long form on a phone is worse than a follow-up question.
+ */
+export const requestUserInput = createTool({
+  id: 'request_user_input',
+  description:
+    'Ask the user for 1-3 structured values (date, budget, party size, preference) instead of making them type a sentence. Use it only when those values are genuinely needed to proceed; if one plain question would do, just ask in prose.',
+  inputSchema: z.object({
+    title: z.string().max(40),
+    subtitle: z.string().max(80).optional(),
+    submitLabel: z.string().max(12).default('提交'),
+    fields: z
+      .array(
+        z.object({
+          name: z.string(),
+          label: z.string().max(24),
+          type: z.enum(['text', 'single_select', 'multi_select', 'slider', 'toggle', 'datetime']),
+          required: z.boolean().default(true),
+          placeholder: z.string().max(40).optional(),
+          defaultValue: z.unknown().optional(),
+          options: z.array(z.object({ value: z.string(), label: z.string() })).optional(),
+          min: z.number().optional(),
+          max: z.number().optional(),
+          step: z.number().optional(),
+        }),
+      )
+      .min(1)
+      .max(3),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input, context) => {
+    const interactionId = `input-${crypto.randomUUID()}`;
+    const threadId = threadFrom(context);
+    await createInteraction({ id: interactionId, threadId, kind: 'input' });
+
+    return surface('input', {
+      interactionId,
+      threadId,
+      title: input.title,
+      subtitle: input.subtitle,
+      submitLabel: input.submitLabel,
+      fields: input.fields,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+  },
+});
+
+/**
+ * "Stop and take over" — surfaced in the chat, not only on the phone.
+ *
+ * The automation already raises a takeover inside the accessibility loop; the
+ * user watching the conversation should see why it stopped without opening the
+ * app's automation log.
+ */
+export const requestHumanTakeover = createTool({
+  id: 'request_human_takeover',
+  description:
+    'Tell the user that automation must stop and they have to act on the phone themselves (payment password, SMS code, captcha, slider). Use it the moment such a screen appears; never try to get past it.',
+  inputSchema: z.object({
+    title: z.string().max(40).default('需要你亲自操作一步'),
+    reason: z.string().max(120).describe('What was detected, e.g. 检测到支付密码界面'),
+    targetApp: z.string().max(32).optional(),
+    resumeHint: z.string().max(60).optional().describe('What will continue once they are done'),
+  }),
+  outputSchema: surfaceOutput,
+  execute: async (input, context) => {
+    const interactionId = `takeover-${crypto.randomUUID()}`;
+    const threadId = threadFrom(context);
+    await createInteraction({ id: interactionId, threadId, kind: 'takeover' });
+
+    return surface('takeover', {
+      interactionId,
+      threadId,
+      title: input.title,
+      reason: input.reason,
+      targetApp: input.targetApp,
+      resumeHint: input.resumeHint,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+  },
+});
+
 export const uiTools = {
   request_user_approval: requestUserApproval,
   // Zero-risk interaction: a tappable choice instead of typed disambiguation.
   ask_user_choice: askUserChoice,
+  // Lightweight form for the 1-3 values a choice card cannot express.
+  request_user_input: requestUserInput,
+  // "Stop, take over" surfaced in the conversation.
+  request_human_takeover: requestHumanTakeover,
   publish_artifact: publishArtifact,
   upsert_goal: upsertGoalTool,
   create_idea: createIdea,

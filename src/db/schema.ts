@@ -374,6 +374,39 @@ export const parallelPlanRuns = sqliteTable(
   (t) => [index('idx_parallel_plan_thread').on(t.threadId, t.updatedAt)],
 );
 
+/**
+ * Zero-risk interaction answers (choice cards, input forms, takeover prompts).
+ *
+ * Approvals have their own table because they gate execution. These do not gate
+ * anything at the server — the answer simply needs to survive long enough to be
+ * delivered, and to be resumeable when a workflow step is waiting on it.
+ */
+export const interactions = sqliteTable(
+  'interactions',
+  {
+    id: text('id').primaryKey(),
+    threadId: text('thread_id').notNull(),
+    kind: text('kind').notNull(),
+    status: text('status').notNull().default('pending'),
+    /** Raw answer the client sent back. */
+    value: text('value_json', { mode: 'json' }).$type<unknown>(),
+    /** Human-readable line shown when the card collapses. */
+    displayLabel: text('display_label'),
+    /**
+     * Set only when a workflow step is parked on this answer. Approvals solved
+     * the same problem with `pending_approval_id`; an interaction that nothing
+     * is waiting on simply has these null and the client forwards the answer as
+     * a normal chat turn.
+     */
+    workflowName: text('workflow_name'),
+    mastraRunId: text('mastra_run_id'),
+    suspendedStepId: text('suspended_step_id'),
+    createdAt: text('created_at').notNull(),
+    resolvedAt: text('resolved_at'),
+  },
+  (t) => [index('idx_interactions_thread').on(t.threadId, t.createdAt)],
+);
+
 export const schema = {
   userDevices,
   deviceTokens,

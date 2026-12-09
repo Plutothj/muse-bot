@@ -33,6 +33,7 @@ import { recordAction } from '../services/rollbackEngine.js';
 import { searchAll } from '../storage/search.js';
 import { pushToClients } from '../services/serverPush.js';
 import { isHighRiskRecord } from '../services/approvalRisk.js';
+import { getInteraction, resolveInteractionIfPending } from '../storage/interactions.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
 import { setPendingApprovalCount } from '../services/agentStatus.js';
 import {
@@ -107,6 +108,61 @@ spaces.get('/messages/:id/resume', async (c) => {
 // ---------------------------------------------------------------------------
 // Approvals
 // ---------------------------------------------------------------------------
+
+/**
+ * Answers a zero-risk interaction (choice / input form / takeover prompt).
+ *
+ * Two destinations, decided by the row itself:
+ *   - bound to a workflow run → `resume()` wakes the parked step with the value;
+ *   - not bound → nothing is waiting server-side, and the client delivers the
+ *     answer as an ordinary chat turn. Returning `{ forwarded: 'chat' }` says so
+ *     explicitly instead of pretending the server did something.
+ *
+ * The conditional update runs first for the same reason as approvals: two taps
+ * on one card must not answer twice.
+ */
+spaces.post('/interactions/:id/respond', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req
+    .json<{ value?: unknown; displayLabel?: string }>()
+    .catch(() => ({}) as { value?: unknown; displayLabel?: string });
+
+  const interaction = await getInteraction(id);
+  if (!interaction) return c.json({ error: 'interaction not found' }, 404);
+
+  const displayLabel = String(body.displayLabel ?? '').slice(0, 200);
+  const applied = await resolveInteractionIfPending({
+    id,
+    value: body.value,
+    displayLabel,
+  });
+  if (!applied) {
+    return c.json({ interaction, alreadyResolved: true, resumedVia: 'none' });
+  }
+
+  // A workflow-bound answer resumes through the recorded engine run; anything
+  // else is answered by the conversation itself.
+  if (interaction.mastraRunId && interaction.workflowName) {
+    try {
+      const { resumeWorkflowForInteraction } = await import('../services/workflowRunner.js');
+      const run = await resumeWorkflowForInteraction({
+        interactionId: id,
+        value: body.value,
+        displayLabel,
+      });
+      return c.json({
+        interaction: await getInteraction(id),
+        resumedVia: run ? 'workflow' : 'none',
+        run,
+      });
+    } catch (error) {
+      console.warn('[interaction] workflow resume failed', error);
+      return c.json({ interaction: await getInteraction(id), resumedVia: 'none' });
+    }
+  }
+
+  return c.json({ interaction: await getInteraction(id), resumedVia: 'chat', forwarded: 'chat' });
+});
 
 spaces.get('/approvals', async (c) => {
   const status = c.req.query('status') as 'pending' | 'approved' | 'rejected' | 'expired' | undefined;

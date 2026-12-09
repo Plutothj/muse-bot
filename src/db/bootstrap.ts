@@ -278,6 +278,25 @@ const statements: string[] = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_parallel_plan_thread ON parallel_plan_runs(thread_id, updated_at)`,
+
+  // ---- Interaction answers (choice / input / takeover) ----
+  // Approvals gate execution and live in their own table. These do not gate
+  // anything server-side; the row exists so an answer survives long enough to
+  // be delivered, and so a workflow step waiting on it can be resumed.
+  `CREATE TABLE IF NOT EXISTS interactions (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    value_json TEXT,
+    display_label TEXT,
+    workflow_name TEXT,
+    mastra_run_id TEXT,
+    suspended_step_id TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_interactions_thread ON interactions(thread_id, created_at)`,
 ];
 
 let initialized: Promise<void> | null = null;

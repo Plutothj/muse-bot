@@ -314,6 +314,50 @@ async function settleRun(input: {
 }
 
 /**
+ * Wakes a run parked on a zero-risk interaction answer.
+ *
+ * Same shape as the approval path, different payload: the step's `resumeSchema`
+ * receives `{ kind: 'interaction', value, displayLabel }` instead of an approval
+ * decision. A workflow only reaches here when it deliberately created the
+ * interaction with its own run id attached — nothing infers it.
+ */
+export async function resumeWorkflowForInteraction(input: {
+  interactionId: string;
+  value: unknown;
+  displayLabel?: string;
+}): Promise<WorkflowRunRecord | null> {
+  const { getInteraction } = await import('../storage/interactions.js');
+  const row = await getInteraction(input.interactionId);
+  if (!row?.mastraRunId || !row.workflowName) return null;
+
+  const { mastra } = await import('../mastra/index.js');
+  const engine = mastra.getWorkflow(row.workflowName as never) as unknown as {
+    createRun: (options: { runId: string }) => Promise<{
+      resume: (args: unknown) => Promise<unknown>;
+    }>;
+  };
+
+  try {
+    const run = await engine.createRun({ runId: row.mastraRunId });
+    await run.resume({
+      step: row.suspendedStepId ?? undefined,
+      resumeData: {
+        kind: 'interaction',
+        value: input.value,
+        displayLabel: input.displayLabel,
+      },
+    } as never);
+    // The business run this interaction belongs to is not stored on the
+    // interaction row; the engine resume is the observable effect. Report the
+    // interaction id so the caller can log it without inventing a run record.
+    return { id: input.interactionId } as unknown as WorkflowRunRecord;
+  } catch (error) {
+    console.warn('[workflow] interaction resume failed', error);
+    return null;
+  }
+}
+
+/**
  * Wakes a run parked on an approval.
  *
  * Called by the approval route after the row is resolved. It looks the engine
