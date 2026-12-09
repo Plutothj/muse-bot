@@ -59,3 +59,67 @@ export async function writeProactivity(
 
   return { level, quietHours, updatedAt };
 }
+
+// ---------------------------------------------------------------------------
+// Connectors
+// ---------------------------------------------------------------------------
+
+export type ConnectorSwitch = { read: boolean; write: boolean };
+export type ConnectorMap = Record<string, ConnectorSwitch>;
+
+/**
+ * Defaults for the connectors the settings screen shows. Kept server-side so a
+ * fresh install and a reinstalled app agree on what "connected" means.
+ */
+const DEFAULT_CONNECTORS: ConnectorMap = {
+  gmail: { read: true, write: false },
+  calendar: { read: true, write: true },
+  notion: { read: true, write: false },
+  drive: { read: true, write: false },
+  health: { read: false, write: false },
+};
+
+export async function readConnectors(userId = 'owner'): Promise<ConnectorMap> {
+  const rows = await db.select().from(userSettings).where(eq(userSettings.userId, userId));
+  const stored = rows[0]?.connectors ?? {};
+  return { ...DEFAULT_CONNECTORS, ...stored };
+}
+
+/**
+ * Merges a single connector patch.
+ *
+ * Write implies read: a connector that may send but not read is not a coherent
+ * state the agent can act on, so enabling write also enables read.
+ */
+export async function writeConnector(
+  userId: string,
+  connectorId: string,
+  patch: Partial<ConnectorSwitch>,
+): Promise<ConnectorMap> {
+  const current = await readConnectors(userId);
+  const existing = current[connectorId] ?? { read: false, write: false };
+  const next: ConnectorSwitch = {
+    read: patch.read ?? existing.read,
+    write: patch.write ?? existing.write,
+  };
+  if (next.write) next.read = true;
+
+  const connectors: ConnectorMap = { ...current, [connectorId]: next };
+  const updatedAt = new Date().toISOString();
+
+  await db
+    .insert(userSettings)
+    .values({
+      userId,
+      proactivity: 'balanced',
+      quietHours: DEFAULT_QUIET_HOURS,
+      connectors,
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: userSettings.userId,
+      set: { connectors, updatedAt },
+    });
+
+  return connectors;
+}

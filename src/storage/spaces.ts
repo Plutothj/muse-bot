@@ -284,6 +284,21 @@ export async function getApproval(id: string): Promise<ApprovalRecord | null> {
   return rows[0] ? toApproval(rows[0]) : null;
 }
 
+/**
+ * Revokes a standing "always" grant.
+ *
+ * `resolveApproval` only touches pending rows, so an already-approved grant has
+ * to be flipped directly. The scope is cleared too: leaving `always` in place
+ * would keep it matching even though the status changed.
+ */
+export async function revokeStandingApproval(id: string): Promise<ApprovalRecord | null> {
+  await db
+    .update(approvals)
+    .set({ status: 'rejected', scope: 'once', resolvedAt: now() })
+    .where(and(eq(approvals.id, id), eq(approvals.status, 'approved')));
+  return getApproval(id);
+}
+
 export async function resolveApproval(input: {
   id: string;
   status: 'approved' | 'rejected';

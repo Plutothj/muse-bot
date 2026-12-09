@@ -57,6 +57,7 @@ const statements: string[] = [
     user_id TEXT PRIMARY KEY,
     proactivity TEXT NOT NULL DEFAULT 'balanced',
     quiet_hours_json TEXT NOT NULL,
+    connectors_json TEXT DEFAULT '{}',
     updated_at TEXT NOT NULL
   )`,
 
@@ -250,6 +251,8 @@ async function run(): Promise<void> {
   await ensureColumn('artifacts', 'version', 'INTEGER DEFAULT 1');
   await ensureColumn('user_workflows', 'description', "TEXT NOT NULL DEFAULT ''");
   await ensureColumn('user_workflows', 'consecutive_failures', 'INTEGER DEFAULT 0');
+  // Per-connector read/write switches (see userSettings in schema.ts).
+  await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
 }
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {

@@ -59,6 +59,15 @@ export const userSettings = sqliteTable('user_settings', {
   quietHours: text('quiet_hours_json', { mode: 'json' })
     .$type<{ enabled: boolean; start: string; end: string }>()
     .notNull(),
+  /**
+   * Per-connector read/write switches, keyed by connector id.
+   *
+   * Lives here rather than in its own table because it is a handful of booleans
+   * that the agent reads on every turn; a join per turn would be wasted work.
+   */
+  connectors: text('connectors_json', { mode: 'json' })
+    .$type<Record<string, { read: boolean; write: boolean }>>()
+    .default({}),
   updatedAt: text('updated_at').notNull(),
 });
 

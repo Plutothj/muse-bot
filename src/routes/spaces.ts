@@ -19,6 +19,7 @@ import {
   patchGoal,
   patchIdea,
   resolveApproval,
+  revokeStandingApproval,
   updateThread,
   upsertArtifact,
   upsertFeed,
@@ -32,7 +33,12 @@ import { searchAll } from '../storage/search.js';
 import { pushToClients } from '../services/serverPush.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
 import { setPendingApprovalCount } from '../services/agentStatus.js';
-import { readProactivity, writeProactivity } from '../services/proactiveSettings.js';
+import {
+  readConnectors,
+  readProactivity,
+  writeConnector,
+  writeProactivity,
+} from '../services/proactiveSettings.js';
 
 const spaces = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
 
@@ -103,6 +109,49 @@ spaces.get('/messages/:id/resume', async (c) => {
 spaces.get('/approvals', async (c) => {
   const status = c.req.query('status') as 'pending' | 'approved' | 'rejected' | 'expired' | undefined;
   return c.json({ approvals: await listApprovals(status) });
+});
+
+/**
+ * Standing grants: the active consequences of "always allow".
+ *
+ * The permissions panel shows these, because that is the only thing an approval
+ * actually leaves behind. Listing the raw approval history would show decisions
+ * that no longer grant anything.
+ */
+spaces.get('/permissions', async (c) => {
+  const approved = await listApprovals('approved');
+  const now = Date.now();
+  const standing = approved
+    .filter((approval) => approval.scope === 'always')
+    .map((approval) => {
+      const grantedAt = approval.resolvedAt ?? approval.createdAt;
+      // serviceName/title live inside the payload, not on the row.
+      const payload = (approval.payload ?? {}) as Record<string, unknown>;
+      return {
+        id: approval.id,
+        service: String(payload.serviceName ?? 'Muse'),
+        scope: approval.actionType,
+        duration: `永久（${grantedAt.slice(0, 10)} 起）`,
+        title: String(payload.title ?? approval.actionType),
+        ageMs: now - new Date(grantedAt).getTime(),
+      };
+    });
+  return c.json({ permissions: standing });
+});
+
+/**
+ * Revoking a standing grant.
+ *
+ * There is no separate grant row: an "always" approval *is* the grant, so
+ * revoking flips it to rejected, which makes `findStandingApproval` stop
+ * matching it.
+ */
+spaces.delete('/permissions/:id', async (c) => {
+  const id = c.req.param('id');
+  const approval = await getApproval(id);
+  if (!approval) return c.json({ error: 'permission not found' }, 404);
+  const revoked = await revokeStandingApproval(id);
+  return c.json({ ok: Boolean(revoked), id });
 });
 
 spaces.post('/approvals/:id/resolve', async (c) => {
@@ -313,6 +362,76 @@ spaces.patch('/artifacts/:id', async (c) => {
   return c.json(updated);
 });
 
+/**
+ * Rewrites an artifact's body from a natural-language instruction.
+ *
+ * This is what the artifact viewer's bottom bar calls. The previous client-side
+ * implementation appended a "备注" div, which looked like an edit but never
+ * changed the document. Here the agent gets the current HTML plus the
+ * instruction and returns a full replacement body; the PATCH path above records
+ * the undo snapshot.
+ */
+spaces.post('/artifacts/:id/rewrite', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req
+    .json<{ instruction?: string }>()
+    .catch(() => ({}) as { instruction?: string });
+  const instruction = (body.instruction ?? '').trim();
+  if (!instruction) return c.json({ error: 'instruction is required' }, 400);
+
+  const prior = await getArtifactRow(id);
+  if (!prior) return c.json({ error: 'artifact not found' }, 404);
+
+  const { mastra } = await import('../mastra/index.js');
+  const agent = mastra.getAgent('museAgent');
+  const result = await agent.generate(
+    [
+      `你在修改一个 HTML artifact。当前内容如下：`,
+      '```html',
+      String(prior.htmlContent ?? '').slice(0, 12_000),
+      '```',
+      `用户要求：${instruction}`,
+      '只输出完整的、可直接渲染的新 HTML，不要解释，不要加 markdown 代码围栏。',
+      '保留原有的结构与样式类名，只做用户要求的变化。',
+    ].join('\n'),
+    { memory: { thread: `artifact-${id}`, resource: 'owner' } } as never,
+  );
+
+  // Strip a fence if the model added one despite the instruction.
+  const rewritten = String(result.text ?? '')
+    .trim()
+    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  if (!rewritten) return c.json({ error: '模型没有返回内容' }, 502);
+
+  await recordAction({
+    actionType: 'artifact_edit',
+    summary: `按指令修改 Artifact「${prior.title}」`,
+    before: {
+      id: prior.id,
+      title: prior.title,
+      type: prior.type,
+      summary: prior.summary,
+      htmlContent: prior.htmlContent,
+      fileUrl: prior.fileUrl,
+      goalId: prior.goalId,
+    },
+    after: { htmlContent: rewritten.slice(0, 2000) },
+  });
+
+  const updated = await upsertArtifact({
+    id,
+    title: prior.title,
+    type: prior.type as never,
+    summary: prior.summary,
+    htmlContent: rewritten,
+    fileUrl: prior.fileUrl ?? undefined,
+    goalId: prior.goalId ?? undefined,
+  });
+  return c.json(updated);
+});
+
 spaces.post('/artifacts', async (c) => {
   const body = await c.req.json<{
     id?: string;
@@ -343,6 +462,26 @@ spaces.post('/artifacts', async (c) => {
 spaces.get('/context/snapshot', (c) => c.json(getLiveSnapshot() ?? {}));
 
 spaces.get('/proactivity', async (c) => c.json(await readProactivity(userScope(c))));
+
+/**
+ * Connector read/write switches.
+ *
+ * These are a real gate: `read` is what the agent may fetch, `write` is what it
+ * may send. The settings screen used to keep them in component state, so every
+ * toggle was lost on navigation.
+ */
+spaces.get('/connectors', async (c) => c.json({ connectors: await readConnectors(userScope(c)) }));
+
+spaces.post('/connectors/:id', async (c) => {
+  const body = await c.req
+    .json<{ read?: boolean; write?: boolean }>()
+    .catch(() => ({}) as { read?: boolean; write?: boolean });
+  if (body.read === undefined && body.write === undefined) {
+    return c.json({ error: 'read or write is required' }, 400);
+  }
+  const connectors = await writeConnector(userScope(c), c.req.param('id'), body);
+  return c.json({ connectors });
+});
 
 spaces.post('/proactivity', async (c) => {
   const body = await c.req
