@@ -3,7 +3,7 @@ import type { HonoBindings, HonoVariables } from '@mastra/hono';
 
 import { getWorkflow } from '../storage/workflows.js';
 import { runWorkflow, toggleWorkflow, workflowOverview, workflowRuns } from '../services/workflowRunner.js';
-import { getPlan, cancelPlan } from '../services/parallelPlan.js';
+import { getPlanState, cancelPlan } from '../services/parallelPlan.js';
 import {
   inspectCronExpression,
   MIN_WORKFLOW_INTERVAL_MINUTES,
@@ -81,13 +81,15 @@ workflows.get('/workflows/:id/runs', async (c) => c.json({ runs: await workflowR
 // ---------------------------------------------------------------------------
 
 workflows.get('/plans/:id', async (c) => {
-  const plan = getPlan(c.req.param('id'));
+  // Reads through to the persisted snapshot: after a restart the in-process
+  // cache is empty while the plan may still be running on the engine.
+  const plan = await getPlanState(c.req.param('id'));
   if (!plan) return c.json({ error: 'plan not found' }, 404);
   return c.json(plan);
 });
 
 workflows.post('/plans/:id/cancel', async (c) => {
-  const plan = cancelPlan(c.req.param('id'));
+  const plan = await cancelPlan(c.req.param('id'));
   if (!plan) return c.json({ error: 'plan not found' }, 404);
   return c.json(plan);
 });

@@ -66,7 +66,16 @@ async function emitTaskUpdate(
   const state = await loadPlanState(planId);
   if (!state) return;
 
-  const tasks = state.tasks.map((task) => (task.taskId === taskId ? { ...task, ...patch } : task));
+  const tasks = state.tasks.map((task) => {
+    if (task.taskId !== taskId) return task;
+
+    // Cancellation is terminal. Without this guard a lane that was aborted a
+    // moment ago still writes `failed` (or a late `done`) and the card flips
+    // back to "running/finished" after the user pressed stop.
+    if (task.status === 'cancelled') return task;
+
+    return { ...task, ...patch };
+  });
   const next: ParallelPlanState = { ...state, tasks, updatedAt: new Date().toISOString() };
   await savePlanState(next);
 
@@ -83,8 +92,18 @@ const runLane = createStep({
   id: 'run-plan-lane',
   inputSchema: laneSchema,
   outputSchema: laneResultSchema,
-  execute: async ({ inputData }) => {
+  execute: async ({ inputData, abortSignal }) => {
     const startedAt = Date.now();
+    // A cancel that landed while this lane was queued must not start it: the
+    // user already said stop, so spending tokens now is pure waste.
+    if (abortSignal?.aborted) {
+      await emitTaskUpdate(inputData.planId, inputData.taskId, {
+        status: 'cancelled',
+        progressText: '已被用户终止',
+      });
+      return { taskId: inputData.taskId, ok: false, text: '', error: 'PLAN_CANCELLED' };
+    }
+
     await emitTaskUpdate(inputData.planId, inputData.taskId, {
       status: 'running',
       progressText: '开始处理…',
@@ -109,6 +128,9 @@ const runLane = createStep({
 
       const result = await agent.generate(inputData.prompt, {
         memory: { thread: inputData.threadId, resource: 'owner' },
+        // Wiring the engine's signal through is what makes cancel real: without
+        // it the workflow reports `canceled` while the model keeps generating.
+        abortSignal,
       } as never);
 
       const text = String(result.text ?? '').trim();
@@ -119,14 +141,19 @@ const runLane = createStep({
       });
       return { taskId: inputData.taskId, ok: true, text };
     } catch (error) {
-      const message = error instanceof Error ? error.message : '子任务失败';
+      const aborted = Boolean(abortSignal?.aborted);
+      const message = aborted
+        ? '已被用户终止'
+        : error instanceof Error
+          ? error.message
+          : '子任务失败';
       await emitTaskUpdate(inputData.planId, inputData.taskId, {
-        status: 'failed',
+        status: aborted ? 'cancelled' : 'failed',
         progressText: message,
-        error: message,
+        error: aborted ? undefined : message,
         durationMs: Date.now() - startedAt,
       });
-      return { taskId: inputData.taskId, ok: false, text: '', error: message };
+      return { taskId: inputData.taskId, ok: false, text: '', error: aborted ? 'PLAN_CANCELLED' : message };
     }
   },
 });

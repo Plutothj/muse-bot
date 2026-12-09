@@ -44,6 +44,27 @@ export async function savePlanState(
     });
 }
 
+/**
+ * Updates only the linkage columns, leaving `state_json` alone.
+ *
+ * Writing the whole state here would clobber lane progress: the caller's copy
+ * was read before the lanes started, and a lane that reported `running` in the
+ * meantime would be silently reset to `pending`.
+ */
+export async function updatePlanRunMeta(
+  planId: string,
+  patch: { mastraRunId?: string | null; status?: PlanRunStatus },
+): Promise<void> {
+  await db
+    .update(parallelPlanRuns)
+    .set({
+      updatedAt: new Date().toISOString(),
+      ...(patch.mastraRunId !== undefined ? { mastraRunId: patch.mastraRunId } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+    })
+    .where(eq(parallelPlanRuns.planId, planId));
+}
+
 export async function loadPlanState(planId: string): Promise<ParallelPlanState | null> {
   const rows = await db
     .select()

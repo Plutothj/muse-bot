@@ -85,6 +85,19 @@ const MAX_GLOBAL_LANES = 5;
 /** Staged rollout switch; see the migration notes in the commit log. */
 const USE_NATIVE_ENGINE = process.env.MASTRA_WORKFLOW_PARALLEL === 'true';
 
+type CancellableRun = { cancel: () => Promise<void> };
+
+/**
+ * Engine runs currently executing in this process, keyed by plan id.
+ *
+ * `Run.cancel()` aborts the execution that instance owns. Reopening the same
+ * run id from storage gives a handle to the record but not to the live abort
+ * controller, so cancelling through a fresh instance only rewrites status while
+ * the model keeps generating. Keeping the live handle is the difference between
+ * a real stop and a cosmetic one.
+ */
+const activeEngineRuns = new Map<string, CancellableRun>();
+
 /**
  * Runs a plan on the native engine.
  *
@@ -99,8 +112,9 @@ async function runPlanOnEngine(
   emit?: PlanEmitter,
 ): Promise<ParallelPlanState> {
   const { state, prompts } = plan;
-  const { savePlanState } = await import('../storage/parallelPlans.js');
-  const { loadPlanState } = await import('../storage/parallelPlans.js');
+  const { savePlanState, loadPlanState, updatePlanRunMeta } = await import(
+    '../storage/parallelPlans.js'
+  );
 
   // Persist the initial snapshot first: lane steps read it back rather than
   // carrying the whole state through the engine's payload.
@@ -129,9 +143,24 @@ async function runPlanOnEngine(
     };
     const engineRunId = `planrun-${state.planId}`;
     const engineRun = await engine.createRun({ runId: engineRunId });
-    await engineRun.start({ inputData: lanes });
+    // Record the linkage BEFORE starting: a cancel that arrives during the first
+    // lane needs to find this run, and waiting until the end would leave a
+    // window where the button does nothing. Meta-only on purpose — writing the
+    // whole state here would reset lane progress that has already reported in.
+    await updatePlanRunMeta(state.planId, { mastraRunId: engineRunId, status: 'running' });
 
-    await savePlanState(state, { mastraRunId: engineRunId, status: 'done' });
+    // `cancel()` only aborts the execution it owns. A fresh Run instance can
+    // read the stored status but has no handle on the in-flight abort
+    // controller, so the live instance is kept — that is what makes the stop
+    // button actually stop the model instead of relabelling the card.
+    activeEngineRuns.set(state.planId, engineRun as unknown as CancellableRun);
+    try {
+      await engineRun.start({ inputData: lanes });
+    } finally {
+      activeEngineRuns.delete(state.planId);
+    }
+
+    await updatePlanRunMeta(state.planId, { status: 'done' });
   } catch (error) {
     console.warn('[parallelPlan] native run failed', error);
     await savePlanState(state, { status: 'failed' });
@@ -371,6 +400,21 @@ export function getPlan(planId: string): ParallelPlanState | null {
 }
 
 /**
+ * Card state for a plan, including one this process never held.
+ *
+ * The in-memory map is a render cache for the current process; after a restart
+ * (or on a different instance) it is empty while the plan is still running on
+ * the engine. Falling back to the persisted snapshot is what lets a reconnecting
+ * client re-render the card instead of getting a 404.
+ */
+export async function getPlanState(planId: string): Promise<ParallelPlanState | null> {
+  const cached = snapshot(planId);
+  if (cached) return cached;
+  const { loadPlanState } = await import('../storage/parallelPlans.js');
+  return loadPlanState(planId);
+}
+
+/**
  * Starts a plan in the background and returns its initial state immediately so
  * the tool can render the card without blocking the chat stream. Progress
  * arrives as `data-parallel-plan` updates on the same channel.
@@ -383,16 +427,78 @@ export function publishParallelPlan(plan: {
   return plan.state;
 }
 
-export function cancelPlan(planId: string): ParallelPlanState | null {
+/**
+ * Cancels a plan, whichever engine is running it.
+ *
+ * Two things must both happen, and they are not the same thing:
+ *   1. the card must say cancelled immediately (the user is looking at it), and
+ *   2. the engine run must actually abort, or the model keeps burning tokens
+ *      and lanes keep driving the phone after the button was pressed.
+ *
+ * The legacy in-memory path is kept for `MASTRA_WORKFLOW_PARALLEL=false`.
+ */
+export async function cancelPlan(planId: string): Promise<ParallelPlanState | null> {
+  const entry = plans.get(planId);
+
+  if (entry) {
+    entry.cancelled = true;
+    // Abort the in-flight sub-agents; relabelling alone let them keep running
+    // and then overwrite their status back to `done` when they finished.
+    for (const controller of entry.controllers.values()) {
+      controller.abort(new Error('PLAN_CANCELLED'));
+    }
+    entry.controllers.clear();
+  }
+
+  // Native engine: cancel through the LIVE instance when this process owns it.
+  // Falling back to a reopened instance still writes `canceled` to storage, which
+  // is right for a run executing on another instance where nothing local can be
+  // aborted — but it cannot stop work in flight.
+  const live = activeEngineRuns.get(planId);
+  if (live) {
+    try {
+      await live.cancel();
+    } catch (error) {
+      console.warn('[parallelPlan] live engine cancel failed', error);
+    }
+  }
+
+  const { loadPlanRun, savePlanState } = await import('../storage/parallelPlans.js');
+  const record = await loadPlanRun(planId);
+  if (!record) return entry ? markPlanCancelled(planId) : null;
+
+  if (!live && record.mastraRunId && record.status === 'running') {
+    try {
+      const { mastra } = await import('../mastra/index.js');
+      const engine = mastra.getWorkflow('parallelPlanWorkflow') as unknown as {
+        createRun: (options: { runId: string }) => Promise<CancellableRun>;
+      };
+      const engineRun = await engine.createRun({ runId: record.mastraRunId });
+      await engineRun.cancel();
+    } catch (error) {
+      // The card still flips below; a stuck engine run shows up in its own log.
+      console.warn('[parallelPlan] engine cancel failed', error);
+    }
+  }
+
+  // Anything still pending/running is cancelled from the user's point of view,
+  // even if the engine has not observed the abort yet.
+  const state = record.state;
+  const tasks = state.tasks.map((task) =>
+    task.status === 'pending' || task.status === 'running'
+      ? { ...task, status: 'cancelled' as const, progressText: '已被用户终止' }
+      : task,
+  );
+  const next: ParallelPlanState = { ...state, tasks, updatedAt: new Date().toISOString() };
+  await savePlanState(next, { status: 'cancelled' });
+  pushPlanCard(next);
+  return next;
+}
+
+/** Flips the cached entry's card to cancelled and emits it. */
+function markPlanCancelled(planId: string): ParallelPlanState | null {
   const entry = plans.get(planId);
   if (!entry) return null;
-  entry.cancelled = true;
-  // Abort the in-flight sub-agents; relabelling alone let them keep running and
-  // then overwrite their status back to `done` when they finished.
-  for (const controller of entry.controllers.values()) {
-    controller.abort(new Error('PLAN_CANCELLED'));
-  }
-  entry.controllers.clear();
   for (const task of entry.state.tasks) {
     if (task.status === 'pending' || task.status === 'running') {
       task.status = 'cancelled';
@@ -401,14 +507,17 @@ export function cancelPlan(planId: string): ParallelPlanState | null {
   }
   entry.state.updatedAt = new Date().toISOString();
   const next = snapshot(planId);
-  if (next) {
-    pushToClients({
-      type: 'thread_message',
-      threadId: next.threadId,
-      messageId: `${next.planId}-update`,
-      parts: [{ type: 'data-parallel-plan', id: next.planId, data: next }],
-      createdAt: next.updatedAt,
-    });
-  }
+  if (next) pushPlanCard(next);
   return next;
+}
+
+/** Emits the plan card part the client already renders. */
+function pushPlanCard(state: ParallelPlanState): void {
+  pushToClients({
+    type: 'thread_message',
+    threadId: state.threadId,
+    messageId: `${state.planId}-update`,
+    parts: [{ type: 'data-parallel-plan', id: state.planId, data: state }],
+    createdAt: state.updatedAt,
+  });
 }
