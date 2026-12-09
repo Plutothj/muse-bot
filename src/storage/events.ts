@@ -43,10 +43,11 @@ function inferPushOptions(data?: Record<string, unknown>): ExpoPushOptions {
   const kind = typeof data?.kind === 'string' ? data.kind : typeof data?.event === 'string' ? data.event : '';
   if (kind === 'approval' || kind === 'approval_request') {
     const highRisk = data?.riskLevel === 'high';
+    const isProactiveDraft = data?.proactiveOrigin === true;
     return {
-      channelId: 'muse_approval_system',
+      channelId: isProactiveDraft ? 'muse_proactive_system' : 'muse_approval_system',
       categoryId: highRisk ? 'APPROVAL_HIGH_RISK' : 'APPROVAL_CATEGORY',
-      priority: 'high',
+      priority: isProactiveDraft ? 'default' : 'high',
       sound: 'default',
     };
   }

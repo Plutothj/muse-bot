@@ -258,10 +258,40 @@ const statements: string[] = [
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     reason TEXT NOT NULL,
+    dedup_topic TEXT,
     deliver_after TEXT NOT NULL,
+    expires_at TEXT,
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_proactive_deferred_due ON proactive_deferred(deliver_after)`,
+  `CREATE TABLE IF NOT EXISTS proactive_brain_runs (
+    id TEXT PRIMARY KEY,
+    trigger_kind TEXT NOT NULL,
+    trigger_summary TEXT NOT NULL,
+    input_fingerprint TEXT NOT NULL,
+    tools_used_json TEXT NOT NULL DEFAULT '[]',
+    action TEXT NOT NULL,
+    urgency TEXT NOT NULL DEFAULT 'low',
+    confidence REAL NOT NULL DEFAULT 0,
+    dedup_topic TEXT,
+    reasoning TEXT NOT NULL,
+    title TEXT,
+    message TEXT,
+    outcome TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_cny REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_brain_runs_created ON proactive_brain_runs(created_at)`,
+  `CREATE TABLE IF NOT EXISTS proactive_feedback_log (
+    id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    dedup_topic TEXT,
+    summary TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_proactive_feedback_created ON proactive_feedback_log(created_at)`,
 
   // ---- Parallel plans ----
   // Index + latest card snapshot only. Per-lane progress is snapshotted by the
@@ -313,6 +343,12 @@ async function run(): Promise<void> {
   await ensureColumn('user_workflows', 'consecutive_failures', 'INTEGER DEFAULT 0');
   // Per-connector read/write switches (see userSettings in schema.ts).
   await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
+  await ensureColumn('user_settings', 'shadow_mode', 'INTEGER NOT NULL DEFAULT 0');
+  // Independent proactive brain spend & draft-approval caps + deferred TTLs.
+  await ensureColumn('daily_token_usage', 'proactive_cost_cny', 'REAL DEFAULT 0');
+  await ensureColumn('proactive_daily_budget', 'proactive_draft_approvals', 'INTEGER DEFAULT 0');
+  await ensureColumn('proactive_deferred', 'dedup_topic', 'TEXT');
+  await ensureColumn('proactive_deferred', 'expires_at', 'TEXT');
   // Native-workflow linkage (see workflowRuns in schema.ts): without these the
   // engine run id is lost on restart and a suspended approval can never resume.
   await ensureColumn('workflow_runs', 'mastra_run_id', 'TEXT');

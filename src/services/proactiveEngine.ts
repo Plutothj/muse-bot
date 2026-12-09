@@ -48,7 +48,7 @@ const COOLDOWN_MINUTES: Record<string, number> = {
   'parking.detected': 10,
 };
 
-function isQuietHours(quietHours: ProactivitySettings['quietHours'], at = new Date()): boolean {
+export function isQuietHours(quietHours: ProactivitySettings['quietHours'], at = new Date()): boolean {
   if (!quietHours.enabled) return false;
   const [startHour, startMinute] = quietHours.start.split(':').map(Number);
   const [endHour, endMinute] = quietHours.end.split(':').map(Number);

@@ -14,6 +14,7 @@ import { intentRouterAgent } from './agents/intent-router.js';
 import { memoryExtractorAgent } from './agents/memory-extractor.js';
 import { itineraryAgent } from './agents/itinerary-agent.js';
 import { museAgent } from './agents/muse-agent.js';
+import { proactiveBrainAgent, proactiveRefinerAgent } from './agents/proactive-brain.js';
 import {
   androidSubAgent,
   builderSubAgent,
@@ -42,6 +43,9 @@ export const mastra = new Mastra({
     memoryExtractorAgent,
     // Trip/commute planner; see itinerary-agent.ts.
     itineraryAgent,
+    // Proactive Perception Brain (Stage 1 fastModel + Stage 2 defaultModel refiner).
+    proactiveBrainAgent,
+    proactiveRefinerAgent,
     // Specialist lanes used by dispatch_parallel_plan.
     researchSubAgent,
     builderSubAgent,

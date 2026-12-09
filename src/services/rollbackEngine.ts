@@ -112,16 +112,19 @@ export async function getAuditLog(id: string): Promise<AuditLogEntry | null> {
 /** Restores a goal's checklist to a recorded snapshot and recomputes progress. */
 async function restoreGoalSteps(
   goalId: string,
-  steps: Array<{ id: string; done: boolean }>,
+  steps: Array<{ id: string; text?: string; done: boolean }>,
+  fullRestore = false,
 ): Promise<void> {
   const rows = await db.select().from(goals).where(eq(goals.id, goalId));
   const row = rows[0];
   if (!row) throw new Error('目标不存在，可能已被删除');
-  const doneFlags = new Map(steps.map((step) => [step.id, step.done]));
-  const nextSteps = row.steps.map((step) => ({
-    ...step,
-    done: doneFlags.get(step.id) ?? step.done,
-  }));
+  const nextSteps =
+    fullRestore && steps.every((step) => typeof step.text === 'string')
+      ? steps.map((step) => ({ id: step.id, text: step.text!, done: step.done }))
+      : row.steps.map((step) => {
+          const prev = steps.find((s) => s.id === step.id);
+          return { ...step, done: prev ? prev.done : step.done };
+        });
   const done = nextSteps.filter((step) => step.done).length;
   const progress = nextSteps.length === 0 ? row.progress : Math.round((done / nextSteps.length) * 100);
   await db
@@ -218,12 +221,16 @@ async function undo(entry: AuditLogEntry): Promise<string> {
     }
 
     case 'goal_step': {
-      // Snapshot carries the step flags as they were before the toggle.
+      // Snapshot carries the step flags (or full step list when added by the Proactive Brain).
       const goalId = String(before.goalId ?? '');
       const steps = Array.isArray(before.steps) ? before.steps : null;
       if (!goalId || !steps) throw new Error('缺少目标步骤快照，无法撤销');
-      await restoreGoalSteps(goalId, steps as Array<{ id: string; done: boolean }>);
-      return '已还原目标步骤勾选状态';
+      await restoreGoalSteps(
+        goalId,
+        steps as Array<{ id: string; text?: string; done: boolean }>,
+        Boolean(before.fullRestore),
+      );
+      return '已还原目标步骤状态';
     }
 
     case 'feed_write':
@@ -271,6 +278,19 @@ export async function rollbackAction(id: string): Promise<RollbackResult> {
       .update(actionAuditLog)
       .set({ rollbackStatus: 'rolled_back', rolledBackAt })
       .where(and(eq(actionAuditLog.id, id), eq(actionAuditLog.rollbackStatus, 'none')));
+    if (entry.runId.startsWith('proactive-brain:')) {
+      const dedupTopic = entry.runId.slice('proactive-brain:'.length) || undefined;
+      void import('./proactiveState.js')
+        .then(({ recordProactiveFeedback }) =>
+          recordProactiveFeedback({
+            action: 'undone_auto_action',
+            eventType: entry.actionType,
+            dedupTopic,
+            title: entry.summary,
+          }),
+        )
+        .catch(() => undefined);
+    }
     return { ok: true, status: 200, message, rolledBackAt };
   } catch (error) {
     return {

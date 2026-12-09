@@ -1,3 +1,5 @@
+import { db } from '../db/index.js';
+import { contextEvents } from '../db/schema.js';
 import type { ContextEventEnvelope, LiveContextSnapshot } from '../types/context.js';
 import { recordEvent } from '../storage/events.js';
 import { getLiveSnapshot, setLiveSnapshot } from './liveContext.js';
@@ -15,6 +17,9 @@ function merge(current: LiveContextSnapshot | null, delta: LiveContextSnapshot):
     device: { ...current?.device, ...delta.device },
     calendarHint: { ...current?.calendarHint, ...delta.calendarHint },
     permissions: { ...current?.permissions, ...delta.permissions },
+    localSignals: delta.localSignals
+      ? { ...current?.localSignals, ...delta.localSignals }
+      : current?.localSignals,
   };
 }
 
@@ -57,6 +62,16 @@ export async function ingestContextEvents(events: ContextEventEnvelope[]): Promi
       title: event.type,
       body: JSON.stringify(event.payload ?? {}),
     });
+    await db
+      .insert(contextEvents)
+      .values({
+        eventId: event.eventId,
+        kind: event.type,
+        payload: event.payload ?? {},
+        occurredAt: event.occurredAt || new Date().toISOString(),
+      })
+      .onConflictDoNothing()
+      .catch(() => undefined);
     accepted += 1;
 
     try {

@@ -54,6 +54,12 @@ export type LiveContextSnapshot = {
     stepsToday?: number;
     readinessLevel?: 'low' | 'normal' | 'high';
   };
+  parkingPin?: {
+    lat: number;
+    lng: number;
+    savedAt: string;
+    note?: string;
+  };
   device?: {
     batteryLevel?: number;
     isCharging?: boolean;
@@ -73,6 +79,30 @@ export type LiveContextSnapshot = {
     nextEventStartAt?: string;
   };
   permissions?: DevicePermissionSummary;
+  /** Privacy-shielded atomic signals extracted on-device (PII-redacted, zero OTPs). */
+  localSignals?: {
+    recentNotices?: Array<{
+      category: 'parcel' | 'bill' | 'flight' | 'chat' | 'other';
+      importance: 'high' | 'normal' | 'low';
+      title?: string;
+      summary: string;
+      code?: string;
+      amount?: string;
+      merchant?: string;
+      flight?: string;
+      app?: string;
+      postedAt: string;
+    }>;
+    missedCalls?: Array<{
+      peer: string;
+      known: boolean;
+      at?: string;
+      count?: number;
+    }>;
+    topApps?: Array<{ app: string; minutes: number }>;
+    recentShares?: Array<{ kind: string; label: string; summary: string; at: string }>;
+    updatedAt?: string;
+  };
 };
 
 export type ContextEventEnvelope = {

@@ -9,6 +9,10 @@ import { pushToClients } from './serverPush.js';
 import { isBackgroundBudgetPaused } from './tokenBudget.js';
 import { rebuildMemoryMirrors } from './memoryRetriever.js';
 import { crystallizeSkills } from './skillCrystallizer.js';
+import { runProactiveBrain } from './proactiveBrainRunner.js';
+
+/** Last calendar event checked by the pre-event patrol so we only wake once per event. */
+let lastPreEventKey = '';
 
 /**
  * Background scheduler.
@@ -37,6 +41,16 @@ async function morningBrief(): Promise<void> {
     console.log('[cron] morning brief skipped: daily budget reached');
     return;
   }
+  try {
+    const brainRes = await runProactiveBrain({ kind: 'morning_brief' });
+    if (!brainRes.skipped && brainRes.outcome !== 'fallback_error') {
+      console.log(`[cron] morning brief handled by Proactive Brain (${brainRes.outcome})`);
+      return;
+    }
+  } catch (error) {
+    console.warn('[cron] brain morning brief failed, using deterministic fallback', error);
+  }
+
   const snapshot = getLiveSnapshot();
   const city = snapshot?.location?.city ?? '本地';
   const bullets: string[] = [
@@ -67,7 +81,7 @@ async function morningBrief(): Promise<void> {
     parts: [{ type: 'data-feed-updated', data: { feedId: id, kind: 'morning' } }],
     createdAt: new Date().toISOString(),
   });
-  console.log('[cron] morning brief written');
+  console.log('[cron] morning brief written (fallback)');
 }
 
 async function eveningRecap(): Promise<void> {
@@ -75,6 +89,16 @@ async function eveningRecap(): Promise<void> {
     console.log('[cron] evening recap skipped: daily budget reached');
     return;
   }
+  try {
+    const brainRes = await runProactiveBrain({ kind: 'evening_recap' });
+    if (!brainRes.skipped && brainRes.outcome !== 'fallback_error') {
+      console.log(`[cron] evening recap handled by Proactive Brain (${brainRes.outcome})`);
+      return;
+    }
+  } catch (error) {
+    console.warn('[cron] brain evening recap failed, using deterministic fallback', error);
+  }
+
   const snapshot = getLiveSnapshot();
   const bullets = [
     `今日步数 ${snapshot?.motion?.todaySteps ?? 0}`,
@@ -90,7 +114,58 @@ async function eveningRecap(): Promise<void> {
     editionLabel: `晚安复盘 · ${new Date().toLocaleDateString('zh-CN')}`,
     summaryBullets: bullets,
   });
-  console.log('[cron] evening recap written');
+  console.log('[cron] evening recap written (fallback)');
+}
+
+/**
+ * Low-frequency daytime smart patrol (~every 90-120 min during waking hours).
+ * Short-circuits with ZERO LLM cost inside `runProactiveBrain` when no atomic
+ * facts have changed since the last wakeup.
+ */
+async function smartPatrol(): Promise<void> {
+  try {
+    const res = await runProactiveBrain({
+      kind: 'patrol',
+      label: `日间巡检 ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`,
+    });
+    if (!res.skipped) {
+      console.log(`[cron] smart patrol settled: ${res.outcome}`);
+    }
+  } catch (error) {
+    console.warn('[cron] smart patrol failed', error);
+  }
+}
+
+/**
+ * Pre-event calendar window check (every 15 min, zero LLM cost unless an event
+ * is actually 25-45 minutes away and hasn't been evaluated yet).
+ */
+async function preEventWindowCheck(): Promise<void> {
+  const snap = getLiveSnapshot();
+  const title = snap?.calendarHint?.nextEventTitle?.trim();
+  const startIso = snap?.calendarHint?.nextEventStartAt;
+  if (!title || !startIso) return;
+
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return;
+  const minsAway = Math.round((startMs - Date.now()) / 60_000);
+  if (minsAway < 20 || minsAway > 45) return;
+
+  const eventKey = `${title}@${startIso}`;
+  if (lastPreEventKey === eventKey) return;
+  lastPreEventKey = eventKey;
+
+  try {
+    const res = await runProactiveBrain({
+      kind: 'pre_event',
+      eventTitle: title,
+      startsInMinutes: minsAway,
+      eventStartAt: startIso,
+    });
+    console.log(`[cron] pre-event check (${title}, ${minsAway}m) -> ${res.outcome}`);
+  } catch (error) {
+    console.warn('[cron] pre-event brain check failed', error);
+  }
 }
 
 async function nightlyMemoryTidy(): Promise<void> {
@@ -301,6 +376,16 @@ export async function startScheduler(): Promise<void> {
   track('morning-brief', new Cron('0 8 * * *', { timezone, protect: true }, () => void morningBrief()));
   track('evening-recap', new Cron('30 21 * * *', { timezone, protect: true }, () => void eveningRecap()));
   track('memory-tidy', new Cron('0 3 * * *', { timezone, protect: true }, () => void nightlyMemoryTidy()));
+  // Low-frequency daytime smart patrol (~every 90-120m); short-circuits cleanly if world state hasn't changed.
+  track(
+    'brain-smart-patrol',
+    new Cron('30 9,11,13,15,17,19 * * *', { timezone, protect: true }, () => void smartPatrol()),
+  );
+  // Pre-meeting / pre-event window check (wakes Brain only when an event starts in 20-45m).
+  track(
+    'brain-pre-event',
+    new Cron('*/15 * * * *', { timezone, protect: true }, () => void preEventWindowCheck()),
+  );
 
   await syncWorkflowSchedules();
   // Deferred notices blocked by a meeting/drive/quiet hours are retried every
@@ -311,7 +396,7 @@ export async function startScheduler(): Promise<void> {
     new Cron('*/10 * * * *', { timezone, protect: true }, () => void drainDeferred()),
   );
   console.log(
-    '[cron] scheduler started (08:00 brief, 21:30 recap, 03:00 memory tidy, deferred retry every 10m)',
+    '[cron] scheduler started (08:00 brief, 21:30 recap, daytime smart patrol, 15m pre-event check, 03:00 memory tidy, 10m deferred drain)',
   );
 }
 

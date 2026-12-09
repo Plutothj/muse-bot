@@ -13,6 +13,7 @@ const DEFAULT_QUIET_HOURS = { enabled: true, start: '23:00', end: '07:30' };
 export type ProactivitySettings = {
   level: ProactivityLevel;
   quietHours: { enabled: boolean; start: string; end: string };
+  shadowMode: boolean;
   updatedAt: string;
 };
 
@@ -24,6 +25,7 @@ export async function readProactivity(userId = 'owner'): Promise<ProactivitySett
     return {
       level: 'balanced',
       quietHours: DEFAULT_QUIET_HOURS,
+      shadowMode: false,
       updatedAt: new Date(0).toISOString(),
     };
   }
@@ -31,6 +33,7 @@ export async function readProactivity(userId = 'owner'): Promise<ProactivitySett
   return {
     level: row.proactivity as ProactivityLevel,
     quietHours: { ...DEFAULT_QUIET_HOURS, ...row.quietHours },
+    shadowMode: Boolean(row.shadowMode),
     updatedAt: row.updatedAt,
   };
 }
@@ -39,6 +42,7 @@ export async function writeProactivity(
   userId: string,
   level: ProactivityLevel,
   quietHoursPatch?: { enabled?: boolean; start?: string; end?: string },
+  shadowModePatch?: boolean,
 ): Promise<ProactivitySettings> {
   const current = await readProactivity(userId);
   const updatedAt = new Date().toISOString();
@@ -48,16 +52,17 @@ export async function writeProactivity(
     ...(quietHoursPatch?.start ? { start: quietHoursPatch.start } : {}),
     ...(quietHoursPatch?.end ? { end: quietHoursPatch.end } : {}),
   };
+  const shadowMode = shadowModePatch !== undefined ? shadowModePatch : current.shadowMode;
 
   await db
     .insert(userSettings)
-    .values({ userId, proactivity: level, quietHours, updatedAt })
+    .values({ userId, proactivity: level, quietHours, shadowMode, updatedAt })
     .onConflictDoUpdate({
       target: userSettings.userId,
-      set: { proactivity: level, quietHours, updatedAt },
+      set: { proactivity: level, quietHours, shadowMode, updatedAt },
     });
 
-  return { level, quietHours, updatedAt };
+  return { level, quietHours, shadowMode, updatedAt };
 }
 
 // ---------------------------------------------------------------------------

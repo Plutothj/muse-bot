@@ -68,6 +68,7 @@ export const userSettings = sqliteTable('user_settings', {
   connectors: text('connectors_json', { mode: 'json' })
     .$type<Record<string, { read: boolean; write: boolean }>>()
     .default({}),
+  shadowMode: integer('shadow_mode', { mode: 'boolean' }).notNull().default(false),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -292,6 +293,7 @@ export const dailyTokenUsage = sqliteTable('daily_token_usage', {
   outputTokens: integer('output_tokens').notNull().default(0),
   cachedTokens: integer('cached_tokens').notNull().default(0),
   estimatedCostCny: real('estimated_cost_cny').notNull().default(0),
+  proactiveCostCny: real('proactive_cost_cny').notNull().default(0),
   backgroundPaused: integer('background_paused', { mode: 'boolean' }).notNull().default(false),
   updatedAt: text('updated_at').notNull(),
 });
@@ -323,6 +325,8 @@ export const proactiveDailyBudget = sqliteTable('proactive_daily_budget', {
   dateKey: text('date_key').primaryKey(),
   /** Notifications that actually interrupted the user (tier >= 2). */
   interruptions: integer('interruptions').notNull().default(0),
+  /** Proactive draft approval cards pushed today (hard capped at 2/day). */
+  proactiveDraftApprovals: integer('proactive_draft_approvals').notNull().default(0),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -343,11 +347,61 @@ export const proactiveDeferred = sqliteTable(
     body: text('body').notNull(),
     /** Why it was deferred: meeting / driving / on_call / quiet_hours. */
     reason: text('reason').notNull(),
+    /** Semantic dedup topic chosen by the Proactive Brain. */
+    dedupTopic: text('dedup_topic'),
     /** ISO time after which it may be delivered. */
     deliverAfter: text('deliver_after').notNull(),
+    /** ISO deadline after which the reminder is stale and dropped silently. */
+    expiresAt: text('expires_at'),
     createdAt: text('created_at').notNull(),
   },
   (t) => [index('idx_proactive_deferred_due').on(t.deliverAfter)],
+);
+
+/**
+ * Full observability trace for every Proactive Brain wakeup.
+ *
+ * Lets the user inspect why Muse stayed silent, what read-only verification
+ * tools it called, what confidence score it assigned, and whether shadow mode
+ * held the delivery back.
+ */
+export const proactiveBrainRuns = sqliteTable(
+  'proactive_brain_runs',
+  {
+    id: text('id').primaryKey(),
+    triggerKind: text('trigger_kind').notNull(),
+    triggerSummary: text('trigger_summary').notNull(),
+    inputFingerprint: text('input_fingerprint').notNull(),
+    toolsUsed: text('tools_used_json', { mode: 'json' }).$type<string[]>().notNull(),
+    action: text('action').notNull(),
+    urgency: text('urgency').notNull().default('low'),
+    confidence: real('confidence').notNull().default(0),
+    dedupTopic: text('dedup_topic'),
+    reasoning: text('reasoning').notNull(),
+    title: text('title'),
+    message: text('message'),
+    outcome: text('outcome').notNull(),
+    elapsedMs: integer('elapsed_ms').notNull().default(0),
+    estimatedCostCny: real('estimated_cost_cny').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('idx_brain_runs_created').on(t.createdAt)],
+);
+
+/**
+ * User feedback log feeding `<user_proactive_preferences>` in the Brain prompt.
+ */
+export const proactiveFeedbackLog = sqliteTable(
+  'proactive_feedback_log',
+  {
+    id: text('id').primaryKey(),
+    action: text('action').notNull(),
+    eventType: text('event_type').notNull(),
+    dedupTopic: text('dedup_topic'),
+    summary: text('summary'),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('idx_proactive_feedback_created').on(t.createdAt)],
 );
 
 /**
@@ -434,4 +488,6 @@ export const schema = {
   proactiveCooldowns,
   proactiveDailyBudget,
   proactiveDeferred,
+  proactiveBrainRuns,
+  proactiveFeedbackLog,
 };

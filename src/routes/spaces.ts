@@ -290,12 +290,33 @@ spaces.post('/approvals/:id/resolve', async (c) => {
     }
   }
 
+  if (body.status === 'rejected') {
+    const rawPayload = (approval.payload ?? {}) as {
+      proactiveOrigin?: boolean;
+      dedupTopic?: string;
+      title?: string;
+    };
+    if (rawPayload.proactiveOrigin === true) {
+      void import('../services/proactiveState.js')
+        .then(({ recordProactiveFeedback }) =>
+          recordProactiveFeedback({
+            action: 'rejected_draft_approval',
+            eventType: approval.actionType,
+            dedupTopic: rawPayload.dedupTopic,
+            title: rawPayload.title,
+          }),
+        )
+        .catch(() => undefined);
+    }
+  }
+
   if (resumedVia === 'none' && body.status === 'approved' && approval.threadId) {
     resumedVia = 'agent_continuation';
     const payload = (approval.payload ?? {}) as {
       title?: string;
       serviceName?: string;
       details?: Array<{ label?: string; value?: string }>;
+      executionInstruction?: string;
     };
     const detailLines = (payload.details ?? [])
       .map((d) => `${d.label ?? ''}：${d.value ?? ''}`)
@@ -310,6 +331,7 @@ spaces.post('/approvals/:id/resolve', async (c) => {
           payload.title ? `操作标题：${payload.title}` : '',
           payload.serviceName ? `目标服务：${payload.serviceName}` : '',
           detailLines ? `明细：${detailLines}` : '',
+          payload.executionInstruction ? `待执行具体指令：${payload.executionInstruction}` : '',
           '请直接使用该已批准的 approvalId 完成对应动作（不要重复发起审批），然后用简洁中文向用户汇报执行结果。',
         ]
           .filter(Boolean)
@@ -648,10 +670,19 @@ spaces.post('/proactivity', async (c) => {
     .json<{
       level?: 'off' | 'urgent_only' | 'balanced' | 'proactive';
       quietHours?: { enabled?: boolean; start?: string; end?: string };
+      shadowMode?: boolean;
     }>()
-    .catch(() => ({}) as { level?: 'off' | 'urgent_only' | 'balanced' | 'proactive'; quietHours?: { enabled?: boolean; start?: string; end?: string } });
-  if (!body.level) return c.json({ error: 'level is required' }, 400);
-  return c.json(await writeProactivity(userScope(c), body.level, body.quietHours));
+    .catch(
+      () =>
+        ({}) as {
+          level?: 'off' | 'urgent_only' | 'balanced' | 'proactive';
+          quietHours?: { enabled?: boolean; start?: string; end?: string };
+          shadowMode?: boolean;
+        },
+    );
+  const current = await readProactivity(userScope(c));
+  const level = body.level ?? current.level;
+  return c.json(await writeProactivity(userScope(c), level, body.quietHours, body.shadowMode));
 });
 
 spaces.post('/proactive/feedback', async (c) => {
@@ -659,6 +690,7 @@ spaces.post('/proactive/feedback', async (c) => {
     .json<{
       action?: 'snooze_30m' | 'mute_type' | 'helpful';
       eventType?: string;
+      dedupTopic?: string;
       title?: string;
       body?: string;
     }>()
@@ -667,6 +699,7 @@ spaces.post('/proactive/feedback', async (c) => {
         ({}) as {
           action?: 'snooze_30m' | 'mute_type' | 'helpful';
           eventType?: string;
+          dedupTopic?: string;
           title?: string;
           body?: string;
         },
@@ -679,10 +712,57 @@ spaces.post('/proactive/feedback', async (c) => {
     await recordProactiveFeedback({
       action: body.action,
       eventType: body.eventType,
+      dedupTopic: body.dedupTopic,
       title: body.title,
       body: body.body,
     }),
   );
+});
+
+/** Observability trace feed + proactive compute/interruption budget snapshot. */
+spaces.get('/proactive/brain-runs', async (c) => {
+  const limit = Number(c.req.query('limit') ?? 30);
+  const [{ listBrainRuns, readDailyBudget }, { readUsage }, settings] = await Promise.all([
+    import('../services/proactiveState.js'),
+    import('../services/tokenBudget.js'),
+    readProactivity(userScope(c)),
+  ]);
+  const [runs, budget, usage] = await Promise.all([
+    listBrainRuns(limit),
+    readDailyBudget(),
+    readUsage(),
+  ]);
+  return c.json({
+    runs,
+    budget,
+    usage: {
+      proactiveCostCny: Number(usage.proactiveCostCny.toFixed(4)),
+      proactiveBudgetCny: usage.proactiveBudgetCny,
+      proactivePercentUsed: usage.proactivePercentUsed,
+      proactivePaused: usage.proactivePaused,
+    },
+    settings,
+  });
+});
+
+/** On-demand live probe to wake the Proactive Brain and inspect its reasoning. */
+spaces.post('/proactive/brain-probe', async (c) => {
+  const body = await c.req
+    .json<{ note?: string; execute?: boolean }>()
+    .catch(() => ({}) as { note?: string; execute?: boolean });
+  const { runProactiveBrain } = await import('../services/proactiveBrainRunner.js');
+  const settings = await readProactivity(userScope(c));
+  const dryRun = body.execute !== true;
+  const result = await runProactiveBrain(
+    { kind: 'manual_probe', note: body.note?.trim() || undefined },
+    { dryRun },
+  );
+  return c.json({
+    ok: true,
+    dryRun,
+    shadowMode: settings.shadowMode,
+    ...result,
+  });
 });
 
 export default spaces;
