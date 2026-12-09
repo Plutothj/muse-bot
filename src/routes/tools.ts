@@ -1,5 +1,10 @@
 import { Hono } from 'hono';
 import type { HonoBindings, HonoVariables } from '@mastra/hono';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   TTS_MAX_CHARS,
@@ -111,10 +116,98 @@ tools.post('/tts', async (c) => {
 });
 
 /**
- * Speech to text (`POST /v1/tools/asr`, multipart: WAV or Ogg Opus).
+ * Transcodes an arbitrary audio upload to 16-bit PCM mono WAV.
+ *
+ * DeepSeek's ASR only accepts `16-bit PCM WAV` or `Ogg Opus`, mono. The phone
+ * cannot produce either: `expo-audio` on Android exposes only mpeg4/3gp/amr/
+ * aac_adts/webm output formats and has no PCM encoder. Rather than push a
+ * transcoder into the app, the server normalises whatever arrives — which also
+ * covers iOS (m4a) and web (webm) in one place.
+ *
+ * Two details are load-bearing:
+ *
+ *  - the input is written to a temp **file**, never piped in. Android's m4a is
+ *    an MP4 container whose `moov` atom frequently sits at the end of the file;
+ *    ffmpeg cannot seek a pipe and fails with "moov atom not found".
+ *  - the output goes to `pipe:1` and is collected in memory, so no second temp
+ *    file is created for a clip that is only a few hundred KB.
+ */
+function resolveFfmpegPath(): string {
+  // Explicit override first: ffmpeg-static downloads a platform binary at
+  // install time, which can fail behind a restrictive network. Falling back to
+  // an env var lets a deployment point at a system ffmpeg instead.
+  const override = process.env.FFMPEG_PATH;
+  if (override && override.trim()) return override.trim();
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const bundled = require('ffmpeg-static') as string | null;
+    if (bundled) return bundled;
+  } catch {
+    // Not installed; fall through to the PATH lookup.
+  }
+  return 'ffmpeg';
+}
+
+async function transcodeToWav(input: Buffer): Promise<Buffer> {
+  const ffmpegPath = resolveFfmpegPath();
+  const tmpInput = join(tmpdir(), `muse-asr-${randomUUID()}.bin`);
+
+  // A few hundred KB written once; this is far cheaper than teaching the client
+  // to encode PCM.
+  await fs.writeFile(tmpInput, input);
+
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      const child = spawn(
+        ffmpegPath,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          // Read from the file, not stdin: see the moov-atom note above.
+          '-i',
+          tmpInput,
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-acodec',
+          'pcm_s16le',
+          '-f',
+          'wav',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      const chunks: Buffer[] = [];
+      let stderr = '';
+
+      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      child.stderr.on('data', (chunk: Buffer) => {
+        // Bounded: a pathological file can produce a lot of noise.
+        if (stderr.length < 4000) stderr += chunk.toString();
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0 && chunks.length > 0) {
+          resolve(Buffer.concat(chunks));
+          return;
+        }
+        reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
+      });
+    });
+  } finally {
+    await fs.unlink(tmpInput).catch(() => undefined);
+  }
+}
+
+/**
+ * Speech to text (`POST /v1/tools/asr`).
  *
  * The phone records a clip and posts it here; the transcript then goes through
- * the normal chat stream so voice and text share one code path.
+ * the normal chat stream so voice and text share one code path. Any input format
+ * is accepted and normalised to WAV before forwarding.
  */
 tools.post('/asr', async (c) => {
   if (!deepseekSearchEnabled) {
@@ -135,8 +228,30 @@ tools.post('/asr', async (c) => {
   if (file.size > maxBytes) return c.json({ error: 'audio file too large' }, 413);
 
   try {
+    // Normalise to WAV regardless of what the client sent: the phone uploads
+    // m4a/AAC, the browser uploads webm, and DeepSeek accepts neither.
+    const source = Buffer.from(await file.arrayBuffer());
+    let wav: Buffer;
+    try {
+      wav = await transcodeToWav(source);
+    } catch (error) {
+      return c.json(
+        {
+          error: `音频转码失败：${error instanceof Error ? error.message : 'unknown'}`,
+          hint: '服务器需要可用的 ffmpeg（FFMPEG_PATH 或 ffmpeg-static）',
+        },
+        502,
+      );
+    }
+
     const upstream = new FormData();
-    upstream.append('file', file, file.name || 'clip.wav');
+    // Name and MIME must describe the *converted* bytes, not the upload.
+    // `Buffer` is typed against `ArrayBufferLike` (which includes
+    // SharedArrayBuffer) and is not a valid `BlobPart`, so copy into a plain
+    // Uint8Array backed by its own ArrayBuffer.
+    const wavBytes = new Uint8Array(wav.byteLength);
+    wavBytes.set(wav);
+    upstream.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'clip.wav');
 
     const response = await fetch(`${DEEPSEEK_BASE}/v1/tools/asr`, {
       method: 'POST',
