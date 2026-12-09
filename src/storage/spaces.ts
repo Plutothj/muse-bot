@@ -124,17 +124,23 @@ function toMessage(row: typeof chatMessages.$inferSelect): ChatMessageRecord {
   };
 }
 
-export async function createMessage(input: {
-  id: string;
-  threadId: string;
-  role: ChatRole;
-  parts?: unknown[];
-  status?: ChatMessageStatus;
-}): Promise<ChatMessageRecord> {
+export async function createMessage(
+  input: {
+    id: string;
+    threadId: string;
+    role: ChatRole;
+    parts?: unknown[];
+    status?: ChatMessageStatus;
+  },
+  options?: {
+    /** Retried sends can reuse the client id; keep the first row instead of failing. */
+    ignoreDuplicate?: boolean;
+  },
+): Promise<ChatMessageRecord> {
   const createdAt = now();
   const status = input.status ?? 'done';
   const parts = input.parts ?? [];
-  await db.insert(chatMessages).values({
+  const insert = db.insert(chatMessages).values({
     id: input.id,
     threadId: input.threadId,
     role: input.role,
@@ -143,6 +149,11 @@ export async function createMessage(input: {
     status,
     createdAt,
   });
+  if (options?.ignoreDuplicate) {
+    await insert.onConflictDoNothing();
+  } else {
+    await insert;
+  }
   return {
     id: input.id,
     threadId: input.threadId,

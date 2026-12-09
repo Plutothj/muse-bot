@@ -102,6 +102,24 @@ function extractPrompt(messages: unknown): string {
     .trim();
 }
 
+/**
+ * Client-generated id of the newest user message.
+ *
+ * The app already has a local bubble with this id, so persisting the same id
+ * on the server makes `/v1/messages` and the live chat merge by id instead of
+ * producing a second copy under a server-generated id.
+ */
+function extractLastUserId(messages: unknown): string | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as { role?: string; id?: unknown } | null;
+    if (!message || message.role !== 'user') continue;
+    const id = typeof message.id === 'string' ? message.id.trim() : '';
+    if (id) return id;
+  }
+  return undefined;
+}
+
 /** Human labels for the progress chip shown above the stream. */
 const TOOL_LABELS: Record<string, string> = {
   request_user_approval: '等待你的审批',
@@ -295,6 +313,9 @@ export async function chatStreamHandler(c: Context) {
   const threadId = body.threadId ?? 'main';
   const resourceId = body.resourceId ?? 'owner';
   const assistantMessageId = body.messageId ?? `msg-${crypto.randomUUID()}`;
+  // One id source: reuse the client's user-message id instead of minting a
+  // `${assistantMessageId}-user` that the local bubble knows nothing about.
+  const userMessageId = extractLastUserId(body.messages) ?? `${assistantMessageId}-user`;
   const textId = `txt-${Date.now()}`;
 
   // Classify before registering the run: the tier decides the step/timeout/token
@@ -339,13 +360,18 @@ export async function chatStreamHandler(c: Context) {
 
   // Persist both sides before streaming so a mid-stream reconnect always has a
   // row to resume from.
-  await createMessage({
-    id: `${assistantMessageId}-user`,
-    threadId,
-    role: 'user',
-    parts: [{ type: 'text', text: prompt }],
-    status: 'done',
-  });
+  await createMessage(
+    {
+      id: userMessageId,
+      threadId,
+      role: 'user',
+      parts: [{ type: 'text', text: prompt }],
+      status: 'done',
+    },
+    // A retried/outbox send can carry an id the server already stored; keeping
+    // the existing row is correct and must not fail the turn.
+    { ignoreDuplicate: true },
+  );
   await createMessage({
     id: assistantMessageId,
     threadId,
@@ -397,8 +423,18 @@ export async function chatStreamHandler(c: Context) {
   };
 
   const stream = createUIMessageStream({
+    // The stream helper uses this for the response message id. Without it the
+    // AI SDK mints a second id for the SSE assistant message, so useChat writes
+    // a local copy that /v1/messages cannot match by id.
+    generateId: () => assistantMessageId,
     execute: async ({ writer }) => {
       const assembler = new MessageAssembler();
+      // Explicitly open the assistant message with the id already stored in
+      // chat_messages. `generateId` alone is not enough: this helper only
+      // injects the id into an existing `start` chunk, and without one the
+      // client mints its own id and every turn is merged twice.
+      writer.write({ type: 'start', messageId: assistantMessageId });
+      persistChunk({ type: 'start', messageId: assistantMessageId });
       /**
        * Flips false once a write throws, which happens when the client's HTTP
        * connection is gone (app backgrounded, screen locked, network changed).
