@@ -14,6 +14,8 @@ import { recordAction } from '../../services/rollbackEngine.js';
  */
 
 const DEVICE_TOOLS = [
+  'device.get_device_status',
+  'device.get_current_city',
   'device.get_precise_location',
   'device.read_health_summary',
   'device.schedule_local_reminder',
@@ -59,7 +61,9 @@ const deviceToolSchema = z.object({
 export const callAndroidDevice = createTool({
   id: 'call_android_device',
   description:
-    'Invoke a capability on the user’s Android phone: calendar, alarms, contacts, notification reply, usage stats, or accessibility automation. Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first.',
+    'Invoke a capability on the user’s Android phone: current battery/charging/device model (device.get_device_status), current city from GPS (device.get_current_city), precise coordinates, calendar, alarms, contacts, notification reply, usage stats, or accessibility automation. ' +
+    'Whenever the user asks about their phone’s battery, charging state, device model, or which city they are in right now, call these device tools instead of answering from the context snapshot — the snapshot is only refreshed periodically and can be out of date. ' +
+    'Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first.',
   inputSchema: deviceToolSchema,
   outputSchema: z.object({
     ok: z.boolean(),
