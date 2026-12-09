@@ -60,7 +60,7 @@ export type LiveContextSnapshot = {
     lowPowerMode?: boolean;
     networkType?: 'wifi' | 'cellular' | 'offline';
     appState?: 'active' | 'background' | 'inactive';
-    audioOutput?: 'speaker' | 'headphones' | 'carplay' | 'unknown';
+    audioOutput?: 'speaker' | 'headphones' | 'bluetooth' | 'car_bluetooth' | 'carplay' | 'unknown';
     call?: {
       inCall?: boolean;
       ringing?: boolean;

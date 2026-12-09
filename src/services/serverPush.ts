@@ -11,6 +11,7 @@ export type ServerPushEvent =
   | { type: 'thread_message'; threadId: string; messageId: string; parts: unknown[]; createdAt: string }
   | { type: 'approval_request'; approvalId: string; threadId: string; payload: Record<string, unknown> }
   | { type: 'approval_resolved'; approvalId: string; status: 'approved' | 'rejected' }
+  | { type: 'approval_expired'; approvalId: string }
   | { type: 'context_snapshot'; snapshot: Partial<LiveContextSnapshot> }
   | { type: 'progress'; threadId: string; text: string }
   | { type: 'agent_status'; status: AgentStatusSnapshot }

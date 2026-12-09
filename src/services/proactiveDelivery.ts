@@ -1,5 +1,9 @@
 import type { ContextEventEnvelope } from '../types/context.js';
-import { decideProactive, type ProactiveDecision } from './proactiveEngine.js';
+import {
+  decideProactive,
+  evaluateContextBlock,
+  type ProactiveDecision,
+} from './proactiveEngine.js';
 import { readProactivity } from './proactiveSettings.js';
 import { getLiveSnapshot } from './liveContext.js';
 import { getRainOutlook } from './weather.js';
@@ -14,6 +18,7 @@ import {
   loadCooldowns,
   recordCooldown,
   removeDeferred,
+  rescheduleDeferred,
 } from './proactiveState.js';
 import { isBackgroundBudgetPaused } from './tokenBudget.js';
 
@@ -26,9 +31,11 @@ import { isBackgroundBudgetPaused } from './tokenBudget.js';
  * Tier 3 → same as 2 for now; voice delivery is a client capability.
  *
  * All gate state (cooldowns, daily interruption budget, deferred queue) lives in
- * SQLite. It used to be an in-memory `Record`, which meant every `tsx watch`
- * reload reset the cooldowns and the user got the same reminder twice.
+ * SQLite.
  */
+
+/** Max age before a deferred time-sensitive departure reminder is discarded. */
+const STALE_DEPARTURE_MS = 90 * 60_000;
 
 /** Debug view of persisted cooldowns. */
 export async function deliveryHistory(): Promise<Record<string, number>> {
@@ -36,7 +43,6 @@ export async function deliveryHistory(): Promise<Record<string, number>> {
 }
 
 async function rainSummaryFor(event: ContextEventEnvelope): Promise<string | undefined> {
-  // "Left home" is the only event where precipitation changes the answer today.
   if (event.type !== 'geofence.exit') return undefined;
   const snapshot = getLiveSnapshot();
   const payloadCity =
@@ -58,9 +64,6 @@ async function rainSummaryFor(event: ContextEventEnvelope): Promise<string | und
 export async function evaluateAndDeliver(
   event: ContextEventEnvelope,
 ): Promise<{ decision: ProactiveDecision; delivered: string }> {
-  // Spend gate: when the day's token budget is exhausted, background reasoning
-  // stops entirely. Foreground chat stays available — the user is right there
-  // and can decide for themselves.
   if (await isBackgroundBudgetPaused()) {
     return {
       decision: { eventId: event.eventId, tier: 0, suppressed: true, reason: 'budget_paused' },
@@ -79,33 +82,34 @@ export async function evaluateAndDeliver(
     rainSummary,
   });
 
-  if (decision.suppressed) {
-    console.log(`[proactive] ${event.type} suppressed: ${decision.reason ?? 'unknown'}`);
-    return { decision, delivered: 'none' };
-  }
-
   const text = decision.body ?? decision.title ?? '';
 
-  // Deferred, not dropped: the user is in a meeting or driving, so this waits
-  // for the block to clear instead of nagging now or vanishing forever.
+  // IMPORTANT: Check `contextBlocked` BEFORE returning on `decision.suppressed`!
+  // Previously the early return on `decision.suppressed` made `deferNotice()`
+  // unreachable dead code, silently dropping notices blocked by meetings/calls.
   const contextBlocked =
-    decision.reason?.startsWith('context_') && decision.tier <= 1 && Boolean(decision.title);
+    decision.reason?.startsWith('context_') && decision.tier === 1 && Boolean(decision.title) && Boolean(text);
   if (contextBlocked) {
     await deferNotice({
       eventType: event.type,
       title: decision.title ?? 'Muse',
       body: text,
       reason: decision.reason!.replace('context_', ''),
-      // Re-check in 30 minutes; the drain still runs the full gate, so a
-      // still-blocked context simply defers it again.
-      deliverAfter: new Date(Date.now() + 30 * 60_000),
+      // Re-check in 20 minutes; `drainDeferredNotices` re-runs the full context gate.
+      deliverAfter: new Date(Date.now() + 20 * 60_000),
     });
+    console.log(`[proactive] ${event.type} deferred (${decision.reason})`);
     return { decision, delivered: 'deferred' };
+  }
+
+  if (decision.suppressed) {
+    console.log(`[proactive] ${event.type} suppressed: ${decision.reason ?? 'unknown'}`);
+    return { decision, delivered: 'none' };
   }
 
   await recordCooldown(event.type);
 
-  // Tier 1 stays silent: it is written to Feed/Ideas and never interrupts.
+  // Tier 1 stays silent: written to Feed/Ideas and never interrupts.
   if (decision.tier <= 1) {
     const now = new Date();
     const id = `feed-${randomUUID()}`;
@@ -136,9 +140,7 @@ export async function evaluateAndDeliver(
     return { decision, delivered: 'feed' };
   }
 
-  // Tier 2+: a real interruption, so it must fit today's budget. The claim is
-  // atomic — two events in the same tick must not both slip through a
-  // read-then-write check.
+  // Tier 2+: a real interruption, so it must fit today's budget atomically.
   const budget = await claimInterruptionSlot();
   if (!budget) {
     await deferNotice({
@@ -170,7 +172,11 @@ export async function evaluateAndDeliver(
       ],
       createdAt: new Date().toISOString(),
     },
-    { title: decision.title ?? 'Muse', body: text },
+    {
+      title: decision.title ?? 'Muse',
+      body: text,
+      data: { kind: 'proactive', eventType: event.type, threadId },
+    },
   );
 
   return { decision, delivered: delivery.delivered > 0 ? 'socket' : delivery.pushed ? 'push' : 'none' };
@@ -179,18 +185,42 @@ export async function evaluateAndDeliver(
 /**
  * Drains notices whose blocking context has cleared.
  *
- * Called by the scheduler. Re-runs the cooldown and budget gates, so a deferred
- * item still cannot bypass the silence rules — it just gets a second chance at a
- * moment when speaking is acceptable.
+ * Re-checks the live Context Gate (meeting / driving / call / quiet hours) and
+ * discards stale departure notices so we never buzz in a meeting or tell the
+ * user to bring an umbrella 3 hours after they left.
  */
 export async function drainDeferredNotices(): Promise<{ delivered: number; requeued: number }> {
   const due = await dueNotices();
   if (due.length === 0) return { delivered: 0, requeued: 0 };
 
+  const settings = await readProactivity();
+  const snapshot = getLiveSnapshot();
+  const now = new Date();
+  const stillBlocked = evaluateContextBlock(snapshot, settings, now);
+
   let delivered = 0;
   let requeued = 0;
   for (const notice of due) {
-    const budget = await claimInterruptionSlot();
+    // Time-sensitive departure alerts expire if postponed too long.
+    const dueTime = new Date(notice.deliverAfter).getTime();
+    if (
+      notice.eventType === 'geofence.exit' &&
+      Number.isFinite(dueTime) &&
+      now.getTime() - dueTime > STALE_DEPARTURE_MS
+    ) {
+      await removeDeferred(notice.id);
+      continue;
+    }
+
+    // Still in meeting / call / driving / quiet hours (and not an explicit user snooze)?
+    // Re-defer another 20 minutes instead of interrupting!
+    if (stillBlocked && notice.reason !== 'user_snooze') {
+      await rescheduleDeferred(notice.id, new Date(now.getTime() + 20 * 60_000));
+      requeued += 1;
+      continue;
+    }
+
+    const budget = await claimInterruptionSlot(now);
     if (!budget) break;
 
     const result = await deliverToUser(
@@ -205,9 +235,13 @@ export async function drainDeferredNotices(): Promise<{ delivered: number; reque
           },
           { type: 'text', text: notice.body },
         ],
-        createdAt: new Date().toISOString(),
+        createdAt: now.toISOString(),
       },
-      { title: notice.title, body: notice.body },
+      {
+        title: notice.title,
+        body: notice.body,
+        data: { kind: 'proactive', eventType: notice.eventType, threadId: 'main' },
+      },
     );
 
     if (result.delivered > 0 || result.pushed) {

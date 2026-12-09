@@ -5,6 +5,7 @@ import {
   createApproval,
   findStandingApproval,
   getGoalRow,
+  resolveApprovalIfPending,
   upsertArtifact,
   upsertFeed,
   upsertGoal,
@@ -143,14 +144,30 @@ export const requestUserApproval = createTool({
       },
     });
     // A nudge for when the user is not looking at the app.
-    void notifyAll(input.title, `${input.serviceName} · 需要你批准`, {
-      approvalId,
-      kind: 'approval',
-    }).catch(() => undefined);
+    const detailPreview = input.details
+      .slice(0, 2)
+      .map((d) => `${d.label}：${d.value}`)
+      .join(' · ');
+    void notifyAll(
+      input.title,
+      detailPreview ? `${input.serviceName} · ${detailPreview}` : `${input.serviceName} · 需要你批准`,
+      {
+        approvalId,
+        kind: 'approval',
+        riskLevel: highRisk ? 'high' : input.riskLevel,
+        threadId,
+        serviceName: input.serviceName,
+      },
+    ).catch(() => undefined);
 
     // This await is the HITL guarantee: the model cannot proceed past this
     // point until /v1/approvals/:id/resolve fires.
     const decision = await waitForApproval(approvalId);
+
+    if (decision.status === 'expired') {
+      await resolveApprovalIfPending({ id: approvalId, status: 'expired', scope: 'once' }).catch(() => undefined);
+      pushToClients({ type: 'approval_expired', approvalId });
+    }
 
     const approved = decision.status === 'approved';
     // The broker drops the entry before resolving, so this is the remaining

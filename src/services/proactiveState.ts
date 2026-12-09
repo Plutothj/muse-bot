@@ -150,6 +150,52 @@ export async function removeDeferred(id: string): Promise<void> {
   await db.delete(proactiveDeferred).where(eq(proactiveDeferred.id, id));
 }
 
+/** Pushes a still-blocked deferred notice forward instead of firing into a meeting. */
+export async function rescheduleDeferred(id: string, deliverAfter: Date): Promise<void> {
+  await db
+    .update(proactiveDeferred)
+    .set({ deliverAfter: deliverAfter.toISOString() })
+    .where(eq(proactiveDeferred.id, id));
+}
+
+/**
+ * Records explicit or tray-button user feedback to tune the Silence Gate:
+ *  - `snooze_30m`: parks the notice for 30 minutes;
+ *  - `mute_type`: sets a 24h future backoff in `proactiveCooldowns` so that
+ *    event type stops nagging without requiring a schema migration;
+ *  - `helpful`: clears any artificial mute backoff for that event type.
+ */
+export async function recordProactiveFeedback(input: {
+  action: 'snooze_30m' | 'mute_type' | 'helpful';
+  eventType?: string;
+  title?: string;
+  body?: string;
+}): Promise<{ ok: boolean; action: string }> {
+  const eventType = input.eventType?.trim() || 'proactive.general';
+  if (input.action === 'snooze_30m') {
+    await deferNotice({
+      eventType,
+      title: input.title || 'Muse 提醒',
+      body: input.body || '你稍后让我再次提醒的事项',
+      reason: 'user_snooze',
+      deliverAfter: new Date(Date.now() + 30 * 60_000),
+    });
+    return { ok: true, action: 'snooze_30m' };
+  }
+  if (input.action === 'mute_type') {
+    // Setting `lastDeliveredAt` 24h in the future causes `decideProactive` to
+    // return `user_muted_backoff` until the backoff window expires.
+    await recordCooldown(eventType, Date.now() + 24 * 3600_000);
+    return { ok: true, action: 'mute_type' };
+  }
+  if (input.action === 'helpful') {
+    // Reset any future mute penalty back to now.
+    await recordCooldown(eventType, Date.now());
+    return { ok: true, action: 'helpful' };
+  }
+  return { ok: false, action: input.action };
+}
+
 /** Drops notices older than a day — a late reminder is worse than none. */
 export async function pruneDeferred(now = new Date()): Promise<number> {
   const cutoff = new Date(now.getTime() - 864e5).toISOString();

@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { getWorkflow } from '../../storage/workflows.js';
 import { createApproval } from '../../storage/spaces.js';
+import { notifyAll } from '../../storage/events.js';
 import { newApprovalId } from '../../services/approvalBroker.js';
 import { pushToClients } from '../../services/serverPush.js';
 
@@ -68,6 +69,11 @@ const runOneStep = createStep({
 
     if (step.requiresApproval && !resumeData) {
       const approvalId = newApprovalId();
+      const details = [
+        { label: '步骤', value: `${inputData.stepIndex + 1}/${inputData.totalSteps} · ${step.label}` },
+        { label: '动作', value: step.agentOrTool },
+        { label: '内容', value: (step.prompt ?? step.label).slice(0, 200) },
+      ];
       await createApproval({
         id: approvalId,
         threadId: 'main',
@@ -78,11 +84,8 @@ const runOneStep = createStep({
           title: `自动化「${workflow.name}」需要确认`,
           serviceName: workflow.name,
           riskLevel: 'high',
-          details: [
-            { label: '步骤', value: `${inputData.stepIndex + 1}/${inputData.totalSteps} · ${step.label}` },
-            { label: '动作', value: step.agentOrTool },
-            { label: '内容', value: (step.prompt ?? step.label).slice(0, 200) },
-          ],
+          details,
+          allowedScopes: ['once'],
           workflowId: workflow.id,
           stepId: step.stepId,
         },
@@ -98,10 +101,25 @@ const runOneStep = createStep({
           serviceName: workflow.name,
           title: `自动化「${workflow.name}」需要确认`,
           riskLevel: 'high',
+          details,
+          allowedScopes: ['once'],
+          selectedScope: 'once',
+          status: 'pending',
           workflowId: workflow.id,
           stepId: step.stepId,
         },
       });
+      void notifyAll(
+        `自动化「${workflow.name}」需要确认`,
+        `第 ${inputData.stepIndex + 1}/${inputData.totalSteps} 步：${step.label}`,
+        {
+          approvalId,
+          kind: 'approval',
+          riskLevel: 'high',
+          threadId: 'main',
+          serviceName: workflow.name,
+        },
+      ).catch(() => undefined);
 
       return await suspend({
         approvalId,

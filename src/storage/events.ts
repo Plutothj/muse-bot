@@ -32,16 +32,60 @@ export async function recordEvent(input: {
   });
 }
 
+export type ExpoPushOptions = {
+  channelId?: string;
+  categoryId?: string;
+  priority?: 'default' | 'normal' | 'high';
+  sound?: 'default' | null;
+};
+
+function inferPushOptions(data?: Record<string, unknown>): ExpoPushOptions {
+  const kind = typeof data?.kind === 'string' ? data.kind : typeof data?.event === 'string' ? data.event : '';
+  if (kind === 'approval' || kind === 'approval_request') {
+    const highRisk = data?.riskLevel === 'high';
+    return {
+      channelId: 'muse_approval_system',
+      categoryId: highRisk ? 'APPROVAL_HIGH_RISK' : 'APPROVAL_CATEGORY',
+      priority: 'high',
+      sound: 'default',
+    };
+  }
+  if (kind === 'chat_reply' || kind === 'chat_reply_ready') {
+    return {
+      channelId: 'muse_chat_system',
+      priority: 'high',
+      sound: 'default',
+    };
+  }
+  return {
+    channelId: 'muse_proactive_system',
+    categoryId: 'PROACTIVE_CATEGORY',
+    priority: 'default',
+    sound: 'default',
+  };
+}
+
 export async function sendExpoPush(
   token: string,
   title: string,
   body: string,
   data?: Record<string, unknown>,
+  options?: ExpoPushOptions,
 ): Promise<boolean> {
+  const resolved = { ...inferPushOptions(data), ...(options ?? {}) };
   const response = await fetch('https://exp.host/--/api/v2/push/send', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ to: token, title, body, data: data ?? {} }),
+    body: JSON.stringify({
+      to: token,
+      title,
+      body,
+      data: data ?? {},
+      channelId: resolved.channelId,
+      categoryId: resolved.categoryId,
+      priority: resolved.priority,
+      sound: resolved.sound,
+    }),
   });
   return response.ok;
 }
@@ -50,11 +94,12 @@ export async function notifyAll(
   title: string,
   body: string,
   data?: Record<string, unknown>,
+  options?: ExpoPushOptions,
 ): Promise<{ sent: number }> {
   const devices = await listDevices();
   let sent = 0;
   for (const device of devices) {
-    if (await sendExpoPush(device.token, title, body, data)) sent += 1;
+    if (await sendExpoPush(device.token, title, body, data, options)) sent += 1;
   }
   await recordEvent({ kind: 'push', reference: 'broadcast', title, body });
   return { sent };

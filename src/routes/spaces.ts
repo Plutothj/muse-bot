@@ -268,10 +268,13 @@ spaces.post('/approvals/:id/resolve', async (c) => {
   const resumedInMemory = settleApproval(id, body.status, scope);
 
   // Durable path: nothing was waiting in this process, so the approval must
-  // belong to a workflow snapshot (or to a process that has since restarted).
-  // Only reached when the in-memory waiter missed — a chat turn and a workflow
-  // run never both hold the same approval.
-  let resumedVia: 'memory' | 'workflow' | 'none' = resumedInMemory ? 'memory' : 'none';
+  // belong to a workflow snapshot OR to a chat turn whose waiter was lost across
+  // a restart. Try the workflow snapshot first; if none matches and the user
+  // approved, fire a durable agent continuation so the approval never vanishes
+  // into a dead card.
+  let resumedVia: 'memory' | 'workflow' | 'agent_continuation' | 'none' = resumedInMemory
+    ? 'memory'
+    : 'none';
   if (!resumedInMemory) {
     try {
       const { resumeWorkflowRun } = await import('../services/workflowRunner.js');
@@ -285,6 +288,59 @@ spaces.post('/approvals/:id/resolve', async (c) => {
       // resolved, and the run will be visible as failed in its own log.
       console.warn('[approval] workflow resume failed', error);
     }
+  }
+
+  if (resumedVia === 'none' && body.status === 'approved' && approval.threadId) {
+    resumedVia = 'agent_continuation';
+    const payload = (approval.payload ?? {}) as {
+      title?: string;
+      serviceName?: string;
+      details?: Array<{ label?: string; value?: string }>;
+    };
+    const detailLines = (payload.details ?? [])
+      .map((d) => `${d.label ?? ''}：${d.value ?? ''}`)
+      .filter(Boolean)
+      .join('；');
+    void (async () => {
+      try {
+        const { mastra } = await import('../mastra/index.js');
+        const agent = mastra.getAgent('museAgent');
+        const prompt = [
+          `用户刚刚批准了之前挂起的审批项（approvalId=${id}，范围=${scope}）。`,
+          payload.title ? `操作标题：${payload.title}` : '',
+          payload.serviceName ? `目标服务：${payload.serviceName}` : '',
+          detailLines ? `明细：${detailLines}` : '',
+          '请直接使用该已批准的 approvalId 完成对应动作（不要重复发起审批），然后用简洁中文向用户汇报执行结果。',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        const result = await agent.generate(prompt, {
+          memory: { thread: approval.threadId!, resource: 'owner' },
+        } as never);
+        const text = String((result as { text?: string })?.text ?? '').trim();
+        if (text) {
+          const messageId = `approval-resume-${id}`;
+          const createdAt = new Date().toISOString();
+          pushToClients({
+            type: 'thread_message',
+            threadId: approval.threadId!,
+            messageId,
+            parts: [{ type: 'text', text }],
+            createdAt,
+          });
+          pushToClients({
+            type: 'chat_reply_ready',
+            threadId: approval.threadId!,
+            messageId,
+            title: payload.title ? `已完成：${payload.title}` : 'Muse 已执行审批操作',
+            previewText: text.slice(0, 140),
+            finishedAt: createdAt,
+          });
+        }
+      } catch (error) {
+        console.warn('[approval] durable agent continuation failed', error);
+      }
+    })();
   }
   const resolved = await getApproval(id);
 
@@ -596,6 +652,37 @@ spaces.post('/proactivity', async (c) => {
     .catch(() => ({}) as { level?: 'off' | 'urgent_only' | 'balanced' | 'proactive'; quietHours?: { enabled?: boolean; start?: string; end?: string } });
   if (!body.level) return c.json({ error: 'level is required' }, 400);
   return c.json(await writeProactivity(userScope(c), body.level, body.quietHours));
+});
+
+spaces.post('/proactive/feedback', async (c) => {
+  const body = await c.req
+    .json<{
+      action?: 'snooze_30m' | 'mute_type' | 'helpful';
+      eventType?: string;
+      title?: string;
+      body?: string;
+    }>()
+    .catch(
+      () =>
+        ({}) as {
+          action?: 'snooze_30m' | 'mute_type' | 'helpful';
+          eventType?: string;
+          title?: string;
+          body?: string;
+        },
+    );
+  if (body.action !== 'snooze_30m' && body.action !== 'mute_type' && body.action !== 'helpful') {
+    return c.json({ error: 'action must be snooze_30m, mute_type, or helpful' }, 400);
+  }
+  const { recordProactiveFeedback } = await import('../services/proactiveState.js');
+  return c.json(
+    await recordProactiveFeedback({
+      action: body.action,
+      eventType: body.eventType,
+      title: body.title,
+      body: body.body,
+    }),
+  );
 });
 
 export default spaces;

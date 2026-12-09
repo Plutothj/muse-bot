@@ -4,13 +4,16 @@ import type { ProactivitySettings } from './proactiveSettings.js';
 /**
  * Proactive delivery gate ("Silence Gate").
  *
- * Three layers decide whether an event may interrupt the user:
- *   1. Context gate  — meeting / driving / quiet hours downgrade everything
- *                      except critical events to a silent write.
- *   2. Cooldown gate — the same signal cannot nag again within its window.
- *   3. Value tier    — what the user actually sees (Tier 0..3).
+ * Four layers decide whether an event may interrupt the user:
+ *   1. Composite value — single-sensor chatter (e.g. leaving home on a sunny day
+ *                        with full battery and no upcoming meeting) stays quiet.
+ *   2. Cooldown & user feedback backoff — respects per-event cooldowns and 24h
+ *                        negative-feedback mutes ("少提醒这类").
+ *   3. Context gate    — meeting / driving / active call / quiet hours defer
+ *                        non-critical notices instead of buzzing or dropping.
+ *   4. Value tier      — what the user actually sees (Tier 0..3).
  *
- * The engine is pure so it can be unit-tested and driven by the mock simulator.
+ * The engine is pure so it can be unit-tested and shared with the deferred drain.
  */
 
 export type DeliveryTier = 0 | 1 | 2 | 3;
@@ -26,11 +29,12 @@ export type ProactiveDecision = {
   critical?: boolean;
 };
 
-const CRITICAL_TYPES = new Set(['device.battery_low', 'geofence.enter']);
+/** Only truly urgent signals may interrupt quiet hours / meetings / calls. */
+const CRITICAL_TYPES = new Set(['device.battery_low']);
 
 const COOLDOWN_MINUTES: Record<string, number> = {
-  'geofence.exit': 30,
-  'geofence.enter': 30,
+  'geofence.exit': 45,
+  'geofence.enter': 45,
   'activity.ended': 120,
   'health.sedentary_alert': 120,
   'device.battery_low': 360,
@@ -44,35 +48,6 @@ const COOLDOWN_MINUTES: Record<string, number> = {
   'parking.detected': 10,
 };
 
-/** Per-event base tier when nothing is blocking. */
-function baseTier(event: ContextEventEnvelope): DeliveryTier {
-  switch (event.type) {
-    case 'device.battery_low':
-      return 2;
-    case 'geofence.exit':
-    case 'geofence.enter':
-    case 'location.city_changed':
-      return 2;
-    case 'location.significant_move':
-      return 1;
-    case 'activity.ended':
-    case 'health.sleep_synced':
-    case 'health.sedentary_alert':
-      return 2;
-    case 'input.screenshot_shared':
-    case 'input.clipboard_detected':
-      return 1;
-    case 'parking.detected':
-      return 1;
-    case 'heartbeat.periodic':
-      return 0;
-    case 'nfc.tag_scanned':
-      return 2;
-    default:
-      return 1;
-  }
-}
-
 function isQuietHours(quietHours: ProactivitySettings['quietHours'], at = new Date()): boolean {
   if (!quietHours.enabled) return false;
   const [startHour, startMinute] = quietHours.start.split(':').map(Number);
@@ -84,28 +59,139 @@ function isQuietHours(quietHours: ProactivitySettings['quietHours'], at = new Da
   return start <= end ? minutes >= start && minutes < end : minutes >= start || minutes < end;
 }
 
+/**
+ * Evaluates whether the user is currently in a "do not interrupt" context.
+ * Shared by live event evaluation AND deferred-notice draining so deferred
+ * reminders never fire while the user is still in a meeting or asleep.
+ */
+export function evaluateContextBlock(
+  snapshot: LiveContextSnapshot | null,
+  settings: ProactivitySettings,
+  now = new Date(),
+): 'meeting' | 'driving' | 'on_call' | 'quiet_hours' | null {
+  const inMeeting = snapshot?.calendarHint?.isInMeetingNow === true;
+  const driving = snapshot?.motion?.currentActivity === 'automotive';
+  const onCall =
+    snapshot?.device?.call?.inCall === true ||
+    snapshot?.device?.call?.ringing === true ||
+    snapshot?.device?.isOnPhoneCall === true;
+  const quiet = isQuietHours(settings.quietHours, now);
+  if (inMeeting) return 'meeting';
+  if (driving) return 'driving';
+  if (onCall) return 'on_call';
+  if (quiet) return 'quiet_hours';
+  return null;
+}
+
+/**
+ * Determines whether a location transition has a concrete actionable signal
+ * worth interrupting the user for (composite multi-signal fusion).
+ */
+function hasActionableExitSignal(
+  snapshot: LiveContextSnapshot | null,
+  rainSummary?: string,
+  now = new Date(),
+): { actionable: boolean; extraLine?: string } {
+  if (rainSummary) return { actionable: true, extraLine: rainSummary };
+  const battery = snapshot?.device?.batteryLevel;
+  const charging = snapshot?.device?.isCharging;
+  if (typeof battery === 'number' && battery <= 30 && !charging) {
+    return {
+      actionable: true,
+      extraLine: `刚出门，手机电量仅 ${Math.round(battery)}%，记得带充电宝。`,
+    };
+  }
+  const nextStartAt = snapshot?.calendarHint?.nextEventStartAt;
+  const nextTitle = snapshot?.calendarHint?.nextEventTitle;
+  const nextInMin = nextStartAt
+    ? Math.round((Date.parse(nextStartAt) - now.getTime()) / 60_000)
+    : undefined;
+  if (typeof nextInMin === 'number' && Number.isFinite(nextInMin) && nextInMin > 0 && nextInMin <= 45 && nextTitle) {
+    return {
+      actionable: true,
+      extraLine: `刚出门，${nextInMin} 分钟后有「${nextTitle}」，需要我帮你看下路况吗？`,
+    };
+  }
+  return { actionable: false };
+}
+
+function hasActionableEnterSignal(event: ContextEventEnvelope): boolean {
+  const parcels = Number(event.payload?.parcels ?? 0);
+  return Number.isFinite(parcels) && parcels > 0;
+}
+
+/** Per-event base tier when nothing is blocking. */
+function baseTier(
+  event: ContextEventEnvelope,
+  snapshot: LiveContextSnapshot | null,
+  settings: ProactivitySettings,
+  rainSummary?: string,
+): DeliveryTier {
+  switch (event.type) {
+    case 'device.battery_low':
+      return 2;
+    case 'geofence.exit': {
+      // Composite trigger: don't buzz on sunny, charged, clear-calendar departures
+      // unless the user explicitly chose "proactive" mode.
+      const exitSignal = hasActionableExitSignal(snapshot, rainSummary);
+      if (exitSignal.actionable) return 2;
+      return settings.level === 'proactive' ? 1 : 0;
+    }
+    case 'geofence.enter': {
+      // Composite trigger: buzz only when there is a real pickup/errand attached.
+      if (hasActionableEnterSignal(event)) return 2;
+      return settings.level === 'proactive' ? 1 : 0;
+    }
+    case 'location.city_changed':
+      return 2;
+    case 'location.significant_move':
+      return 1;
+    case 'activity.ended':
+      return 2;
+    case 'health.sleep_synced':
+      // Sleep recap belongs in morning Feed/Ideas silently unless proactive.
+      return settings.level === 'proactive' ? 2 : 1;
+    case 'health.sedentary_alert':
+      return 2;
+    case 'input.screenshot_shared':
+    case 'input.clipboard_detected':
+    case 'parking.detected':
+      return 1;
+    case 'heartbeat.periodic':
+      return 0;
+    case 'nfc.tag_scanned':
+      return 2;
+    default:
+      return 1;
+  }
+}
+
 function describeEvent(
   event: ContextEventEnvelope,
+  snapshot: LiveContextSnapshot | null,
   extra: { rainSummary?: string },
 ): { title: string; body: string } {
   const payload = event.payload ?? {};
   switch (event.type) {
     case 'geofence.exit': {
       const place = String(payload.label ?? '家');
+      const exitSignal = hasActionableExitSignal(snapshot, extra.rainSummary);
       return {
         title: `离开${place}`,
-        body: extra.rainSummary ?? `刚离开${place}，需要我关注路上的天气和路况吗？`,
+        body: exitSignal.extraLine ?? `已离开${place}，状态已更新。`,
       };
     }
     case 'geofence.enter': {
       const place = String(payload.label ?? '常去的地点');
+      const parcels = Number(payload.parcels ?? 0);
       return {
-        title: `到达${place}`,
-        body: payload.parcels
-          ? `快到${place}了，驿站有 ${String(payload.parcels)} 个快递待取${
-              payload.pickupCode ? `（取件码 ${String(payload.pickupCode)}）` : ''
-            }。`
-          : `已到达「${place}」，需要我帮你核对待办或顺路清单吗？`,
+        title: parcels > 0 ? `到${place}顺路取件` : `到达${place}`,
+        body:
+          parcels > 0
+            ? `刚到${place}，本地记录到 ${parcels} 个待取快递${
+                payload.pickupCode ? `（取件码 ${String(payload.pickupCode)}）` : ''
+              }，顺路别忘了取。`
+            : `已到达「${place}」。`,
       };
     }
     case 'location.significant_move': {
@@ -117,33 +203,33 @@ function describeEvent(
     }
     case 'location.city_changed':
       return {
-        title: '跨城提醒',
-        body: `刚到${String(payload.to ?? '新城市')}。要我把酒店、车程和附近联系人都整理出来吗？`,
+        title: '跨城抵达',
+        body: `刚到${String(payload.to ?? '新城市')}。需要我把当地天气、酒店和接下来的行程整理到一起吗？`,
       };
     case 'parking.detected':
       return {
         title: '停车位已记录',
-        body: `已记住停车点${payload.note ? `：${String(payload.note)}` : ''}。`,
+        body: `检测到下车步行，已记住附近停车点${payload.note ? `：${String(payload.note)}` : ''}。`,
       };
     case 'activity.ended':
       return {
         title: '运动完成',
-        body: `本次${String(payload.activity ?? '运动')} ${String(payload.durationMinutes ?? 0)} 分钟，已更新目标进度。`,
+        body: `本次${String(payload.activity ?? '运动')} ${String(payload.durationMinutes ?? 0)} 分钟，已更新运动记录。`,
       };
     case 'health.sleep_synced':
       return {
-        title: '睡眠提醒',
-        body: `昨晚只睡了 ${String(payload.sleepHours ?? '—')} 小时，今天建议降低训练强度。`,
+        title: '睡眠建议',
+        body: `昨晚睡了 ${String(payload.sleepHours ?? '—')} 小时，今天建议适当放缓节奏。`,
       };
     case 'health.sedentary_alert':
       return {
         title: '久坐提醒',
-        body: `已连续静止 ${String(payload.minutes ?? 0)} 分钟，起来喝口水吧。`,
+        body: `已连续静止 ${String(payload.minutes ?? 0)} 分钟，起来活动 2 分钟喝口水吧。`,
       };
     case 'device.battery_low':
       return { title: '电量预警', body: '电量低于 18%，建议现在充电，避免外出失联。' };
     case 'input.screenshot_shared':
-      return { title: '截屏已识别', body: '识别到餐厅/收据内容，要加入清单或写入日历吗？' };
+      return { title: '截屏已识别', body: '识别到可处理的内容，已整理进灵感与上下文。' };
     case 'input.clipboard_detected':
       return {
         title: '识别到单号',
@@ -160,7 +246,7 @@ export function decideProactive(input: {
   event: ContextEventEnvelope;
   snapshot: LiveContextSnapshot | null;
   settings: ProactivitySettings;
-  /** eventType → epoch ms of last delivered notification */
+  /** eventType → epoch ms of last delivered notification (or future mute-until ms). */
   lastDelivered: Record<string, number>;
   rainSummary?: string;
   now?: Date;
@@ -168,34 +254,30 @@ export function decideProactive(input: {
   const { event, snapshot, settings, lastDelivered, rainSummary } = input;
   const now = input.now ?? new Date();
   const base: ProactiveDecision = { eventId: event.eventId, tier: 0, suppressed: true };
-  const critical = CRITICAL_TYPES.has(event.type);
-  const described = describeEvent(event, { rainSummary });
+  const critical =
+    CRITICAL_TYPES.has(event.type) ||
+    (event.type === 'geofence.enter' && hasActionableEnterSignal(event));
+  const described = describeEvent(event, snapshot, { rainSummary });
 
   if (settings.level === 'off' && !critical) {
     return { ...base, reason: 'proactivity_off' };
   }
 
-  // --- Cooldown gate ---
+  // --- Negative-feedback backoff & cooldown gate ---
+  const last = lastDelivered[event.type] ?? 0;
+  if (last > now.getTime() && !critical) {
+    return { ...base, reason: 'user_muted_backoff', ...described };
+  }
   const cooldown = COOLDOWN_MINUTES[event.type];
-  if (cooldown) {
-    const last = lastDelivered[event.type] ?? 0;
-    if (now.getTime() - last < cooldown * 60_000) {
-      return { ...base, reason: `cooldown_${cooldown}m`, ...described };
-    }
+  if (cooldown && now.getTime() - last < cooldown * 60_000) {
+    return { ...base, reason: `cooldown_${cooldown}m`, ...described };
   }
 
   // --- Context gate ---
-  const inMeeting = snapshot?.calendarHint?.isInMeetingNow === true;
-  const driving = snapshot?.motion?.currentActivity === 'automotive';
-  const onCall =
-    snapshot?.device?.call?.inCall === true ||
-    snapshot?.device?.call?.ringing === true ||
-    snapshot?.device?.isOnPhoneCall === true;
-  const quiet = isQuietHours(settings.quietHours, now);
-  const blockedBy = inMeeting ? 'meeting' : driving ? 'driving' : onCall ? 'on_call' : quiet ? 'quiet_hours' : null;
-
+  const blockedBy = evaluateContextBlock(snapshot, settings, now);
   if (blockedBy && !critical) {
-    // Tier 1 = silent: it shows up in Feed/Ideas, never buzzes.
+    // Tier 1 + `context_*` tells proactiveDelivery to park this in the deferred
+    // queue rather than buzzing mid-meeting or dropping it forever.
     return { ...base, tier: 1, reason: `context_${blockedBy}`, ...described };
   }
 
@@ -203,8 +285,7 @@ export function decideProactive(input: {
     return { ...base, tier: 1, reason: 'urgent_only_downgrade', ...described };
   }
 
-  let tier = baseTier(event);
-  // Balanced mode keeps everything below a full ping unless it is urgent.
+  let tier = baseTier(event, snapshot, settings, rainSummary);
   if (settings.level === 'balanced' && tier > 2 && !critical) tier = 2;
 
   if (tier === 0) return { ...base, tier: 0, reason: 'silent_only', ...described };

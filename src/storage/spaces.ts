@@ -334,7 +334,7 @@ export async function resolveApproval(input: {
  */
 export async function resolveApprovalIfPending(input: {
   id: string;
-  status: 'approved' | 'rejected';
+  status: 'approved' | 'rejected' | 'expired';
   scope?: ApprovalScope;
 }): Promise<boolean> {
   const result = await db.run(sql`
