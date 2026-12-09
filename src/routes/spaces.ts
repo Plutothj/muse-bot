@@ -19,6 +19,7 @@ import {
   patchGoal,
   patchIdea,
   resolveApproval,
+  resolveApprovalIfPending,
   revokeStandingApproval,
   updateThread,
   upsertArtifact,
@@ -171,18 +172,48 @@ spaces.post('/approvals/:id/resolve', async (c) => {
 
   const approval = await getApproval(id);
   if (!approval) return c.json({ error: 'approval not found' }, 404);
-  if (approval.status !== 'pending') {
-    return c.json({ approval, alreadyResolved: true });
+
+  const scope = body.scope ?? 'once';
+
+  /**
+   * Idempotency first, against the database.
+   *
+   * A phone in the user's hand and a notification action can both be tapped for
+   * the same card, and both POSTs can be in flight at once. The conditional
+   * UPDATE is the only place that can decide which one wins: reading the row
+   * first and then updating would let both observe `pending` and both resume a
+   * workflow, running the step twice.
+   */
+  const applied = await resolveApprovalIfPending({ id, status: body.status, scope });
+  if (!applied) {
+    const current = await getApproval(id);
+    return c.json({ approval: current, alreadyResolved: true });
   }
 
-  const resolved = await resolveApproval({
-    id,
-    status: body.status,
-    scope: body.scope ?? 'once',
-  });
-  const scope = body.scope ?? 'once';
-  // This is what actually unblocks the suspended tool call.
-  const resumed = settleApproval(id, body.status, scope);
+  // Fast path: a tool call inside the running chat turn is parked on an
+  // in-process promise. That is the common case and it costs nothing.
+  const resumedInMemory = settleApproval(id, body.status, scope);
+
+  // Durable path: nothing was waiting in this process, so the approval must
+  // belong to a workflow snapshot (or to a process that has since restarted).
+  // Only reached when the in-memory waiter missed — a chat turn and a workflow
+  // run never both hold the same approval.
+  let resumedVia: 'memory' | 'workflow' | 'none' = resumedInMemory ? 'memory' : 'none';
+  if (!resumedInMemory) {
+    try {
+      const { resumeWorkflowRun } = await import('../services/workflowRunner.js');
+      const run = await resumeWorkflowRun({
+        approvalId: id,
+        approved: body.status === 'approved',
+      });
+      if (run) resumedVia = 'workflow';
+    } catch (error) {
+      // A broken workflow must not fail the approval request: the row is already
+      // resolved, and the run will be visible as failed in its own log.
+      console.warn('[approval] workflow resume failed', error);
+    }
+  }
+  const resolved = await getApproval(id);
 
   pushToClients({ type: 'approval_resolved', approvalId: id, status: body.status });
   // Recomputed from the broker so concurrent approvals keep the header correct.
@@ -202,7 +233,7 @@ spaces.post('/approvals/:id/resolve', async (c) => {
     });
   }
 
-  return c.json({ approval: resolved, resumed });
+  return c.json({ approval: resolved, resumed: resumedInMemory, resumedVia });
 });
 
 // ---------------------------------------------------------------------------

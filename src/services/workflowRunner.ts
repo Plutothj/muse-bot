@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
 import {
+  bumpWorkflowOutcome,
+  clearRunApproval,
   createWorkflow,
+  findSuspendedRunByApproval,
   getWorkflow,
+  getWorkflowRun,
   listWorkflowRuns,
   listWorkflows,
   recordWorkflowRun,
@@ -14,22 +18,12 @@ import type {
   WorkflowRecord,
   WorkflowRunRecord,
   WorkflowStatus,
-  WorkflowStepDef,
   WorkflowTrigger,
 } from '../types/spaces.js';
 import { pushToClients } from './serverPush.js';
-
-const escapeHtml = (value: string): string =>
-  value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 import { beginBackgroundTask, endBackgroundTask } from './agentStatus.js';
-import { finishRun, registerRun } from './runRegistry.js';
-import { guardFor, releaseGuard } from './loopGuard.js';
-import { upsertArtifact, upsertFeed } from '../storage/spaces.js';
-import { bumpWorkflowOutcome } from '../storage/workflows.js';
+import { upsertFeed } from '../storage/spaces.js';
+import { AUTOMATION_WORKFLOW_NAME } from '../mastra/workflows/user-automation-workflow.js';
 
 /**
  * User-authored automation runtime.
@@ -92,24 +86,79 @@ export async function createWorkflowFromProposal(input: WorkflowProposal): Promi
   });
 }
 
-function stepInstruction(workflow: WorkflowRecord, step: WorkflowStepDef, stepIndex: number): string {
-  const approvalNote = step.requiresApproval
-    ? '\n注意：这一步涉及对外或不可逆操作，必须先调用 request_user_approval 获得用户批准；若未获批准，停止后续步骤并说明原因。'
-    : '';
-  return [
-    `你正在执行用户自定义自动化「${workflow.name}」的第 ${stepIndex + 1} 步：${step.label}。`,
-    step.prompt ? `具体任务：${step.prompt}` : '',
-    `可用能力域：${step.agentOrTool}。`,
-    '请只完成这一步，用简洁中文输出结果摘要。',
-  ]
-    .filter(Boolean)
-    .join('\n') + approvalNote;
-}
+/** Staged rollout: set to 'false' to fall back to the sequential in-process loop. */
+const USE_NATIVE_AUTOMATION = process.env.MASTRA_WORKFLOW_AUTOMATION !== 'false';
 
 /**
- * Executes one workflow run. Logs every step so the drawer can show a run
- * history; a failure marks the run failed but never leaves it hanging.
+ * Pre-migration sequential runner, retained only as an escape hatch.
+ *
+ * No snapshots, no suspend: a restart loses the run and an approval cannot
+ * survive it. That is acceptable for a rollback path and unacceptable as the
+ * default, which is why `runWorkflow` only reaches this when
+ * `MASTRA_WORKFLOW_AUTOMATION=false`.
  */
+async function runWorkflowSequential(
+  workflow: WorkflowRecord,
+  reason: 'cron' | 'event' | 'manual' = 'manual',
+): Promise<WorkflowRunRecord> {
+  const runId = `run-${randomUUID()}`;
+  const startedAt = new Date().toISOString();
+  const logs: WorkflowRunRecord['logs'] = [
+    { at: startedAt, message: `触发方式：${reason}（回退模式）`, level: 'info' },
+  ];
+  beginBackgroundTask(runId, `自动化「${workflow.name}」`);
+  await recordWorkflowRun({ id: runId, workflowId: workflow.id, status: 'running', logs, startedAt });
+
+  try {
+    const { mastra } = (await import('../mastra/index.js')) as unknown as {
+      mastra: {
+        getAgent: (id: string) => { generate: (input: string, options: unknown) => Promise<{ text?: string }> };
+      };
+    };
+    const agent = mastra.getAgent('museAgent');
+    const outputs: string[] = [];
+    for (const step of workflow.steps) {
+      logs.push({
+        at: new Date().toISOString(),
+        stepId: step.stepId,
+        message: `开始：${step.label}`,
+        level: 'info',
+      });
+      const result = await agent.generate(
+        `你正在执行用户自定义自动化「${workflow.name}」的步骤：${step.label}。${step.prompt ?? ''}`,
+        { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' } } as never,
+      );
+      const text = String(result.text ?? '').trim();
+      if (text) outputs.push(text);
+    }
+
+    const outputRef = await publishOutput(workflow, outputs);
+    logs.push({ at: new Date().toISOString(), message: `完成，输出：${outputRef}`, level: 'info' });
+    const finishedAt = new Date().toISOString();
+    await recordWorkflowRun({
+      id: runId,
+      workflowId: workflow.id,
+      status: 'success',
+      logs,
+      outputRef,
+      startedAt,
+      finishedAt,
+    });
+    endBackgroundTask(runId);
+    return {
+      id: runId,
+      workflowId: workflow.id,
+      status: 'success',
+      logs,
+      outputRef,
+      startedAt,
+      finishedAt,
+    };
+  } catch (error) {
+    return failRun({ workflow, runId, logs, startedAt, error, countTowardOutcome: true });
+  }
+}
+
 export async function runWorkflow(input: {
   workflowId: string;
   reason?: 'cron' | 'event' | 'manual';
@@ -117,122 +166,316 @@ export async function runWorkflow(input: {
   const workflow = await getWorkflow(input.workflowId);
   if (!workflow) throw new Error('workflow not found');
 
+  // Rollback path. Kept deliberately small: it exists so a defect in the native
+  // engine can be escaped with an env var, not as a second runtime to maintain.
+  // Remove it once the native path has run clean for a week.
+  if (!USE_NATIVE_AUTOMATION) return runWorkflowSequential(workflow, input.reason);
+
   const runId = `run-${randomUUID()}`;
   const startedAt = new Date().toISOString();
   const logs: WorkflowRunRecord['logs'] = [
     { at: startedAt, message: `触发方式：${input.reason ?? 'manual'}`, level: 'info' },
   ];
-  let status: WorkflowStatus = 'running';
 
   // Surfaces the automation in the header as 后台任务 · <name> while it runs.
   beginBackgroundTask(runId, `自动化「${workflow.name}」`);
 
-  // Workflows are also real runs: visible in /v1/runs, stoppable from the phone,
-  // and subject to the same repeat-call guard as a chat turn.
-  const wfRun = registerRun({
-    threadId: 'main',
-    tier: 'standard',
-    label: `自动化：${workflow.name}`,
-    runId: `wfrun-${workflow.id}-${Date.now()}`,
+  await recordWorkflowRun({
+    id: runId,
+    workflowId: workflow.id,
+    status: 'running',
+    logs,
+    startedAt,
   });
-  const guard = guardFor(wfRun.runId);
-
-  const emit = () =>
-    pushToClients({
-      type: 'workflow_run',
-      workflowId: workflow.id,
-      runId,
-      status,
-      logs,
-    });
-
-  await recordWorkflowRun({ id: runId, workflowId: workflow.id, status, logs, startedAt });
-  emit();
+  emitRun(workflow.id, runId, 'running', logs);
 
   try {
     const { mastra } = await import('../mastra/index.js');
-    const agent = mastra.getAgent('museAgent');
-    const outputs: string[] = [];
+    const engine = mastra.getWorkflow('userAutomationWorkflow');
+    const engineRunId = `auto-${runId}`;
+    const run = await engine.createRun({ runId: engineRunId });
 
-    for (const [index, step] of workflow.steps.entries()) {
-      if (guard.beforeToolCall(step.agentOrTool, step.prompt ?? step.label).blocked) {
-        throw new Error(`步骤「${step.label}」重复调用被拦截`);
-      }
-      const at = new Date().toISOString();
-      logs.push({ at, stepId: step.stepId, message: `开始：${step.label}`, level: 'info' });
-      emit();
+    const result = await run.start({
+      inputData: {
+        workflowId: workflow.id,
+        businessRunId: runId,
+        totalSteps: workflow.steps.length,
+        stepIndex: 0,
+        outputs: [],
+      },
+    });
 
-      const result = await agent.generate(stepInstruction(workflow, step, index), {
-        memory: { thread: `workflow-${workflow.id}`, resource: 'owner' },
-      } as never);
-      const text = String(result.text ?? '').trim();
-      outputs.push(text);
-      logs.push({ at: new Date().toISOString(), stepId: step.stepId, message: text.slice(0, 200), level: 'info' });
-      emit();
-    }
+    return await settleRun({
+      workflow,
+      runId,
+      engineRunId,
+      result: result as EngineResult,
+      logs,
+      startedAt,
+    });
+  } catch (error) {
+    return await failRun({
+      workflow,
+      runId,
+      logs,
+      startedAt,
+      error,
+      // A throw here is usually a bad definition (missing agent, empty steps),
+      // so it counts toward the auto-disable streak exactly like a failed step.
+      countTowardOutcome: true,
+    });
+  }
+}
 
-    let outputRef: string | undefined;
-    const summary = outputs.filter(Boolean).join('\n\n');
+/**
+ * Merges one engine result into the business run.
+ *
+ * All three terminal shapes go through here — a resumed run settles through the
+ * same door as a fresh one, which is what keeps the two paths from drifting.
+ */
+async function settleRun(input: {
+  workflow: WorkflowRecord;
+  runId: string;
+  engineRunId: string;
+  result: EngineResult;
+  logs: WorkflowRunRecord['logs'];
+  startedAt: string;
+}): Promise<WorkflowRunRecord> {
+  const { workflow, runId, engineRunId, result, logs, startedAt } = input;
 
-    if (workflow.outputSurface === 'feed') {
-      outputRef = `feed-${randomUUID()}`;
-      await upsertFeed({
-        id: outputRef,
-        title: workflow.name,
-        editionLabel: new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-        summaryBullets: outputs.filter(Boolean).map((text) => text.slice(0, 160)),
+  if (result.status === 'suspended') {
+    const suspended = result.suspended?.[0];
+    const stepId = Array.isArray(suspended) ? String(suspended[0]) : undefined;
+    const stepPayload = stepId ? (result.steps?.[stepId]?.suspendPayload as Record<string, unknown> | undefined) : undefined;
+    const approvalId = stepPayload?.approvalId ? String(stepPayload.approvalId) : null;
+
+    logs.push({
+      at: new Date().toISOString(),
+      stepId,
+      message: `等待审批：${String(stepPayload?.label ?? stepId ?? '步骤')}`,
+      level: 'info',
+    });
+
+    await recordWorkflowRun({
+      id: runId,
+      workflowId: workflow.id,
+      status: 'waiting_approval',
+      logs,
+      mastraRunId: engineRunId,
+      suspendedStepId: stepId ?? null,
+      workflowName: AUTOMATION_WORKFLOW_NAME,
+      pendingApprovalId: approvalId,
+      startedAt,
+    });
+    emitRun(workflow.id, runId, 'waiting_approval', logs);
+    endBackgroundTask(runId);
+
+    return { id: runId, workflowId: workflow.id, status: 'waiting_approval', logs, startedAt };
+  }
+
+  if (result.status !== 'success') {
+    const reason =
+      result.status === 'tripwire'
+        ? '步骤被安全策略拦截'
+        : result.error instanceof Error
+          ? result.error.message
+          : `执行失败（${result.status}）`;
+    return await failRun({
+      workflow,
+      runId,
+      logs,
+      startedAt,
+      error: new Error(reason),
+      countTowardOutcome: true,
+    });
+  }
+
+  const outputs = collectOutputs(result);
+  const outputRef = await publishOutput(workflow, outputs);
+  logs.push({ at: new Date().toISOString(), message: `完成，输出：${outputRef}`, level: 'info' });
+
+  const finishedAt = new Date().toISOString();
+  await recordWorkflowRun({
+    id: runId,
+    workflowId: workflow.id,
+    status: 'success',
+    logs,
+    outputRef,
+    // Clear the linkage: nothing is waiting any more, and a stale approval id
+    // would let a later click resume a finished run.
+    pendingApprovalId: null,
+    startedAt,
+    finishedAt,
+  });
+  emitRun(workflow.id, runId, 'success', logs);
+  endBackgroundTask(runId);
+
+  return { id: runId, workflowId: workflow.id, status: 'success', logs, outputRef, startedAt, finishedAt };
+}
+
+/**
+ * Wakes a run parked on an approval.
+ *
+ * Called by the approval route after the row is resolved. It looks the engine
+ * run up in the database rather than in memory, which is the whole point: the
+ * approval may be answered hours later, by a different process.
+ */
+export async function resumeWorkflowRun(input: {
+  approvalId: string;
+  approved: boolean;
+  reason?: string;
+}): Promise<WorkflowRunRecord | null> {
+  const linked = await findSuspendedRunByApproval(input.approvalId);
+  if (!linked?.mastraRunId) return null;
+
+  const workflow = await getWorkflow(linked.workflowId);
+  if (!workflow) return null;
+
+  const row = await getWorkflowRun(linked.id);
+  const logs: WorkflowRunRecord['logs'] = row?.logs ?? [];
+  const startedAt = row?.startedAt ?? new Date().toISOString();
+  logs.push({
+    at: new Date().toISOString(),
+    stepId: linked.suspendedStepId ?? undefined,
+    message: input.approved ? '用户已批准，继续执行' : '用户已拒绝，停止执行',
+    level: 'info',
+  });
+
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    // The recorded name is what routes this approval to the right engine: the
+    // automation workflow and the parallel-plan workflow share this resume path.
+    const engine = mastra.getWorkflow(
+      (linked.workflowName ?? AUTOMATION_WORKFLOW_NAME) as never,
+    ) as unknown as { createRun: (options: { runId: string }) => Promise<{ resume: (args: unknown) => Promise<unknown> }> };
+    // Reopening by id is what reattaches to the persisted snapshot.
+    const run = await engine.createRun({ runId: linked.mastraRunId });
+    const result = await run.resume({
+      step: linked.suspendedStepId ?? undefined,
+      resumeData: { approved: input.approved, approvalId: input.approvalId, reason: input.reason },
+    } as never);
+
+    // The approval is consumed either way, so a second tap cannot replay it.
+    await clearRunApproval(linked.id);
+
+    return await settleRun({
+      workflow,
+      runId: linked.id,
+      engineRunId: linked.mastraRunId,
+      result: result as EngineResult,
+      logs,
+      startedAt,
+    });
+  } catch (error) {
+    await clearRunApproval(linked.id);
+    return await failRun({
+      workflow,
+      runId: linked.id,
+      logs,
+      startedAt,
+      error,
+      // A rejected step is a user decision, not a defect: it must not push the
+      // automation toward auto-disable.
+      countTowardOutcome: input.approved,
+    });
+  }
+}
+
+type EngineResult = {
+  status: string;
+  error?: unknown;
+  suspended?: Array<[string, unknown] | string>;
+  steps?: Record<string, { suspendPayload?: unknown; output?: unknown }>;
+  result?: unknown;
+};
+
+/** Pulls the collected summaries out of the finished loop state. */
+function collectOutputs(result: EngineResult): string[] {
+  const raw = result.result as { outputs?: unknown } | undefined;
+  const outputs = Array.isArray(raw?.outputs) ? raw!.outputs : [];
+  return outputs.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+}
+
+/** Writes the run's result to whichever surface the workflow chose. */
+async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promise<string> {
+  const summary = outputs.join('\n\n');
+
+  if (workflow.outputSurface === 'feed') {
+    const id = `feed-${randomUUID()}`;
+    await upsertFeed({
+      id,
+      title: workflow.name,
+      editionLabel: new Date().toLocaleString('zh-CN', {
+        month: 'numeric',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+      summaryBullets: outputs.map((text) => text.slice(0, 160)),
+    });
+    return id;
+  }
+
+  const id = `msg-${randomUUID()}`;
+  pushToClients({
+    type: 'thread_message',
+    threadId: 'main',
+    messageId: id,
+    parts: [
+      {
+        type: 'data-workflow-result',
+        data: { workflowId: workflow.id, name: workflow.name, text: summary },
+      },
+      { type: 'text', text: `自动化「${workflow.name}」执行完成：\n\n${summary}` },
+    ],
+    createdAt: new Date().toISOString(),
+  });
+  return id;
+}
+
+async function failRun(input: {
+  workflow: WorkflowRecord;
+  runId: string;
+  logs: WorkflowRunRecord['logs'];
+  startedAt: string;
+  error: unknown;
+  countTowardOutcome: boolean;
+}): Promise<WorkflowRunRecord> {
+  const { workflow, runId, logs, startedAt } = input;
+  let status: WorkflowStatus = 'failed';
+  logs.push({
+    at: new Date().toISOString(),
+    message: input.error instanceof Error ? input.error.message : '执行失败',
+    level: 'error',
+  });
+
+  // Three consecutive failures auto-disable the automation: a broken nightly job
+  // must not keep waking the user (or burning tokens) forever.
+  if (input.countTowardOutcome) {
+    const outcome = await bumpWorkflowOutcome(workflow.id, false);
+    if (outcome.disabled) {
+      logs.push({
+        at: new Date().toISOString(),
+        message: `已连续失败 ${outcome.consecutiveFailures} 次，自动化已自动关闭。`,
+        level: 'error',
       });
-    } else {
-      outputRef = `msg-${randomUUID()}`;
-      pushToClients({
+      void pushToClients({
         type: 'thread_message',
         threadId: 'main',
-        messageId: outputRef,
+        messageId: `workflow-disabled-${workflow.id}`,
         parts: [
-          { type: 'data-workflow-result', data: { workflowId: workflow.id, name: workflow.name, text: summary } },
-          { type: 'text', text: `自动化「${workflow.name}」执行完成：\n\n${summary}` },
+          {
+            type: 'data-proactive-notice',
+            data: {
+              title: '自动化已自动关闭',
+              text: `「${workflow.name}」连续失败 ${outcome.consecutiveFailures} 次，已停止定时运行。请检查配置后再手动开启。`,
+              source: 'workflow_guard',
+            },
+          },
         ],
         createdAt: new Date().toISOString(),
       });
     }
-
-    status = 'success';
-    logs.push({ at: new Date().toISOString(), message: `完成，输出：${outputRef}`, level: 'info' });
-  } catch (error) {
-    status = 'failed';
-    logs.push({
-      at: new Date().toISOString(),
-      message: error instanceof Error ? error.message : '执行失败',
-      level: 'error',
-    });
-  }
-
-  // Three consecutive failures auto-disable the automation: a broken nightly job
-  // must not keep waking up the user (or burning tokens) forever.
-  const outcome = await bumpWorkflowOutcome(workflow.id, status === 'success');
-  if (outcome.disabled) {
-    status = 'failed';
-    logs.push({
-      at: new Date().toISOString(),
-      message: `已连续失败 ${outcome.consecutiveFailures} 次，自动化已自动关闭。`,
-      level: 'error',
-    });
-    void pushToClients({
-      type: 'thread_message',
-      threadId: 'main',
-      messageId: `workflow-disabled-${workflow.id}`,
-      parts: [
-        {
-          type: 'data-proactive-notice',
-          data: {
-            title: '自动化已自动关闭',
-            text: `「${workflow.name}」连续失败 ${outcome.consecutiveFailures} 次，已停止定时运行。请检查配置后再手动开启。`,
-            source: 'workflow_guard',
-          },
-        },
-      ],
-      createdAt: new Date().toISOString(),
-    });
   }
 
   const finishedAt = new Date().toISOString();
@@ -241,23 +484,23 @@ export async function runWorkflow(input: {
     workflowId: workflow.id,
     status,
     logs,
-    outputRef: status === 'success' ? logs[logs.length - 1]?.message : undefined,
+    pendingApprovalId: null,
     startedAt,
     finishedAt,
   });
-  emit();
-  finishRun(wfRun.runId);
-  releaseGuard(wfRun.runId);
+  emitRun(workflow.id, runId, status, logs);
   endBackgroundTask(runId);
 
-  return {
-    id: runId,
-    workflowId: workflow.id,
-    status,
-    logs,
-    startedAt,
-    finishedAt,
-  };
+  return { id: runId, workflowId: workflow.id, status, logs, startedAt, finishedAt };
+}
+
+function emitRun(
+  workflowId: string,
+  runId: string,
+  status: WorkflowStatus,
+  logs: WorkflowRunRecord['logs'],
+): void {
+  pushToClients({ type: 'workflow_run', workflowId, runId, status, logs });
 }
 
 export async function toggleWorkflow(id: string, enabled: boolean): Promise<WorkflowRecord | null> {

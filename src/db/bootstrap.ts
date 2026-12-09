@@ -184,6 +184,10 @@ const statements: string[] = [
     status TEXT NOT NULL,
     logs_json TEXT NOT NULL DEFAULT '[]',
     output_ref TEXT,
+    mastra_run_id TEXT,
+    suspended_step_id TEXT,
+    workflow_name TEXT,
+    pending_approval_id TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT
   )`,
@@ -258,6 +262,22 @@ const statements: string[] = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_proactive_deferred_due ON proactive_deferred(deliver_after)`,
+
+  // ---- Parallel plans ----
+  // Index + latest card snapshot only. Per-lane progress is snapshotted by the
+  // engine into mastra.db; duplicating that here would be the second state
+  // machine this migration removes.
+  `CREATE TABLE IF NOT EXISTS parallel_plan_runs (
+    plan_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    goal_summary TEXT NOT NULL,
+    mastra_run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    state_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_parallel_plan_thread ON parallel_plan_runs(thread_id, updated_at)`,
 ];
 
 let initialized: Promise<void> | null = null;
@@ -274,6 +294,18 @@ async function run(): Promise<void> {
   await ensureColumn('user_workflows', 'consecutive_failures', 'INTEGER DEFAULT 0');
   // Per-connector read/write switches (see userSettings in schema.ts).
   await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
+  // Native-workflow linkage (see workflowRuns in schema.ts): without these the
+  // engine run id is lost on restart and a suspended approval can never resume.
+  await ensureColumn('workflow_runs', 'mastra_run_id', 'TEXT');
+  await ensureColumn('workflow_runs', 'suspended_step_id', 'TEXT');
+  await ensureColumn('workflow_runs', 'workflow_name', 'TEXT');
+  await ensureColumn('workflow_runs', 'pending_approval_id', 'TEXT');
+  // Indexed after the column exists: an upgraded database gets the column in
+  // the same boot, and `CREATE INDEX` on a missing column aborts the whole
+  // bootstrap before the ALTER could run.
+  await db.run(
+    sql`CREATE INDEX IF NOT EXISTS idx_workflow_runs_approval ON workflow_runs(pending_approval_id)`,
+  );
 
   await recoverInterruptedStreams();
 }

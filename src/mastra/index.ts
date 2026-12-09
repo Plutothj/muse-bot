@@ -22,9 +22,20 @@ import {
 } from './agents/sub-agents.js';
 import { weatherAgent } from './agents/weather-agent.js';
 import { weatherWorkflow } from './workflows/weather-workflow.js';
+import { userAutomationWorkflow } from './workflows/user-automation-workflow.js';
+import { parallelPlanWorkflow } from './workflows/parallel-plan-workflow.js';
 
 export const mastra = new Mastra({
-  workflows: { weatherWorkflow },
+  workflows: {
+    weatherWorkflow,
+    // User-automation runtime. Registered as a real workflow so its step
+    // snapshots persist in LibSQLStore and an approval posted after a restart
+    // can still resume the exact step that was waiting.
+    userAutomationWorkflow,
+    // Multi-lane plans. Lanes run through `.foreach({ concurrency })` so the
+    // per-plan cap holds while the engine still snapshots each lane.
+    parallelPlanWorkflow,
+  },
   agents: {
     museAgent,
     // Memory-free classifier used by the intent router; see intent-router.ts.

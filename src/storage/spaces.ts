@@ -314,6 +314,29 @@ export async function resolveApproval(input: {
 }
 
 /**
+ * Resolves an approval only if it is still pending.
+ *
+ * Returns true when this call is the one that flipped the row. Two taps on the
+ * same card (app and notification action) can race, and only the conditional
+ * UPDATE can arbitrate: a read-then-write would let both observe `pending` and
+ * both resume a workflow, executing the gated step twice.
+ */
+export async function resolveApprovalIfPending(input: {
+  id: string;
+  status: 'approved' | 'rejected';
+  scope?: ApprovalScope;
+}): Promise<boolean> {
+  const result = await db.run(sql`
+    UPDATE approvals
+    SET status = ${input.status},
+        scope = ${input.scope ?? 'once'},
+        resolved_at = ${now()}
+    WHERE id = ${input.id} AND status = 'pending'
+  `);
+  return Number(result.rowsAffected ?? 0) > 0;
+}
+
+/**
  * Finds a still-valid "always allow" grant for an action category.
  *
  * This makes the 同类自动允许 scope real instead of cosmetic: once granted,

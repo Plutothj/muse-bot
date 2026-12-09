@@ -218,10 +218,34 @@ export const workflowRuns = sqliteTable(
     status: text('status').notNull(),
     logs: text('logs_json', { mode: 'json' }).$type<unknown[]>().notNull(),
     outputRef: text('output_ref'),
+    /**
+     * Mastra run id, when this run is backed by a native workflow.
+     *
+     * The business run id and the engine run id are separate on purpose: the
+     * former is what the app polls, the latter is what `resume()` needs. Storing
+     * the mapping is what lets an approval posted hours later, after a restart,
+     * find the suspended snapshot again.
+     */
+    mastraRunId: text('mastra_run_id'),
+    /** Step the engine is parked on, so resume targets it directly. */
+    suspendedStepId: text('suspended_step_id'),
+    /**
+     * Which registered workflow owns this run.
+     *
+     * Stored rather than assumed: two engines (automation, parallel plan) share
+     * the resume path, and hardcoding one name would silently send the other
+     * workflow's approvals to the wrong place.
+     */
+    workflowName: text('workflow_name'),
+    /** Approval currently gating this run; cleared once consumed. */
+    pendingApprovalId: text('pending_approval_id'),
     startedAt: text('started_at').notNull(),
     finishedAt: text('finished_at'),
   },
-  (t) => [index('idx_workflow_runs_workflow').on(t.workflowId, t.startedAt)],
+  (t) => [
+    index('idx_workflow_runs_workflow').on(t.workflowId, t.startedAt),
+    index('idx_workflow_runs_approval').on(t.pendingApprovalId),
+  ],
 );
 
 export const executionTraces = sqliteTable('execution_traces', {
@@ -324,6 +348,30 @@ export const proactiveDeferred = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (t) => [index('idx_proactive_deferred_due').on(t.deliverAfter)],
+);
+
+/**
+ * Live index for multi-lane plans.
+ *
+ * Only the index and the latest card snapshot live here; per-lane progress
+ * snapshots are the engine's job (`LibSQLStore`). Writing a second checkpoint
+ * state machine in the business database is exactly what this migration exists
+ * to remove.
+ */
+export const parallelPlanRuns = sqliteTable(
+  'parallel_plan_runs',
+  {
+    planId: text('plan_id').primaryKey(),
+    threadId: text('thread_id').notNull(),
+    goalSummary: text('goal_summary').notNull(),
+    mastraRunId: text('mastra_run_id'),
+    status: text('status').notNull().default('running'),
+    /** Latest `ParallelPlanState`, so a reconnecting client can re-render. */
+    state: text('state_json', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [index('idx_parallel_plan_thread').on(t.threadId, t.updatedAt)],
 );
 
 export const schema = {

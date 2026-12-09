@@ -90,6 +90,11 @@ export async function recordWorkflowRun(input: {
   status: WorkflowStatus;
   logs: WorkflowRunRecord['logs'];
   outputRef?: string;
+  /** Engine linkage, present only for runs backed by a native Mastra workflow. */
+  mastraRunId?: string | null;
+  suspendedStepId?: string | null;
+  workflowName?: string | null;
+  pendingApprovalId?: string | null;
   startedAt: string;
   finishedAt?: string;
 }): Promise<void> {
@@ -101,6 +106,10 @@ export async function recordWorkflowRun(input: {
       status: input.status,
       logs: input.logs as unknown as unknown[],
       outputRef: input.outputRef ?? null,
+      mastraRunId: input.mastraRunId ?? null,
+      suspendedStepId: input.suspendedStepId ?? null,
+      workflowName: input.workflowName ?? null,
+      pendingApprovalId: input.pendingApprovalId ?? null,
       startedAt: input.startedAt,
       finishedAt: input.finishedAt ?? null,
     })
@@ -110,6 +119,14 @@ export async function recordWorkflowRun(input: {
         status: input.status,
         logs: input.logs as unknown as unknown[],
         outputRef: input.outputRef ?? null,
+        // Undefined means "leave as is": a later status update must not wipe the
+        // linkage that resume() still needs.
+        ...(input.mastraRunId !== undefined ? { mastraRunId: input.mastraRunId } : {}),
+        ...(input.suspendedStepId !== undefined ? { suspendedStepId: input.suspendedStepId } : {}),
+        ...(input.workflowName !== undefined ? { workflowName: input.workflowName } : {}),
+        ...(input.pendingApprovalId !== undefined
+          ? { pendingApprovalId: input.pendingApprovalId }
+          : {}),
         finishedAt: input.finishedAt ?? null,
       },
     });
@@ -117,6 +134,42 @@ export async function recordWorkflowRun(input: {
     .update(userWorkflows)
     .set({ updatedAt: new Date().toISOString() })
     .where(eq(userWorkflows.id, input.workflowId));
+}
+
+/**
+ * Finds the run parked on an approval.
+ *
+ * This is the bridge between "the user tapped approve" and "the engine has a
+ * suspended snapshot to wake": the approval row alone does not know which
+ * workflow run it belongs to, and the run must be findable after a restart, so
+ * the mapping lives in the database rather than in a process map.
+ */
+export async function findSuspendedRunByApproval(
+  approvalId: string,
+): Promise<{
+  id: string;
+  workflowId: string;
+  mastraRunId: string | null;
+  suspendedStepId: string | null;
+  workflowName: string | null;
+} | null> {
+  const rows = await db
+    .select({
+      id: workflowRuns.id,
+      workflowId: workflowRuns.workflowId,
+      mastraRunId: workflowRuns.mastraRunId,
+      suspendedStepId: workflowRuns.suspendedStepId,
+      workflowName: workflowRuns.workflowName,
+    })
+    .from(workflowRuns)
+    .where(eq(workflowRuns.pendingApprovalId, approvalId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/** Clears the approval linkage once a run has moved past it. */
+export async function clearRunApproval(runId: string): Promise<void> {
+  await db.update(workflowRuns).set({ pendingApprovalId: null }).where(eq(workflowRuns.id, runId));
 }
 
 export async function listWorkflowRuns(
@@ -129,7 +182,17 @@ export async function listWorkflowRuns(
     .where(eq(workflowRuns.workflowId, workflowId))
     .orderBy(desc(workflowRuns.startedAt))
     .limit(limit);
-  return rows.map((row) => ({
+  return rows.map(toRunRecord);
+}
+
+/** One run by business id; used when resuming from an approval. */
+export async function getWorkflowRun(runId: string): Promise<WorkflowRunRecord | null> {
+  const rows = await db.select().from(workflowRuns).where(eq(workflowRuns.id, runId)).limit(1);
+  return rows[0] ? toRunRecord(rows[0]) : null;
+}
+
+function toRunRecord(row: typeof workflowRuns.$inferSelect): WorkflowRunRecord {
+  return {
     id: row.id,
     workflowId: row.workflowId,
     status: row.status as WorkflowStatus,
@@ -137,7 +200,7 @@ export async function listWorkflowRuns(
     outputRef: row.outputRef ?? undefined,
     startedAt: row.startedAt,
     finishedAt: row.finishedAt ?? undefined,
-  }));
+  };
 }
 
 /**

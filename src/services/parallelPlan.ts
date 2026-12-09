@@ -82,6 +82,70 @@ const plans = new Map<string, PlanEntry>();
 const MAX_LANES_PER_PLAN = 4;
 const MAX_GLOBAL_LANES = 5;
 
+/** Staged rollout switch; see the migration notes in the commit log. */
+const USE_NATIVE_ENGINE = process.env.MASTRA_WORKFLOW_PARALLEL === 'true';
+
+/**
+ * Runs a plan on the native engine.
+ *
+ * The card protocol is unchanged: lane steps load the latest
+ * `ParallelPlanState`, patch their own task, and push the same
+ * `data-parallel-plan` part. What changes is who owns progress — the engine
+ * snapshots each lane into mastra.db, so an interrupted run resumes instead of
+ * restarting every lane.
+ */
+async function runPlanOnEngine(
+  plan: { state: ParallelPlanState; prompts: Map<string, string> },
+  emit?: PlanEmitter,
+): Promise<ParallelPlanState> {
+  const { state, prompts } = plan;
+  const { savePlanState } = await import('../storage/parallelPlans.js');
+  const { loadPlanState } = await import('../storage/parallelPlans.js');
+
+  // Persist the initial snapshot first: lane steps read it back rather than
+  // carrying the whole state through the engine's payload.
+  await savePlanState(state);
+
+  const run = registerRun({
+    threadId: state.threadId,
+    tier: 'heavy',
+    label: `计划：${state.goalSummary.slice(0, 40)}`,
+  });
+
+  const lanes = state.tasks.map((task) => ({
+    planId: state.planId,
+    threadId: state.threadId,
+    goalSummary: state.goalSummary,
+    taskId: task.taskId,
+    title: task.title,
+    assignedAgent: task.assignedAgent,
+    prompt: prompts.get(task.taskId) ?? task.title,
+  }));
+
+  try {
+    const { mastra } = await import('../mastra/index.js');
+    const engine = mastra.getWorkflow('parallelPlanWorkflow') as unknown as {
+      createRun: (options: { runId: string }) => Promise<{ start: (args: unknown) => Promise<unknown> }>;
+    };
+    const engineRunId = `planrun-${state.planId}`;
+    const engineRun = await engine.createRun({ runId: engineRunId });
+    await engineRun.start({ inputData: lanes });
+
+    await savePlanState(state, { mastraRunId: engineRunId, status: 'done' });
+  } catch (error) {
+    console.warn('[parallelPlan] native run failed', error);
+    await savePlanState(state, { status: 'failed' });
+  } finally {
+    finishRun(run.runId);
+  }
+
+  // Final state comes from the DB, which lane steps have been patching.
+  const finalState = await loadPlanState(state.planId);
+  const resolved = finalState ?? state;
+  if (emit) await emit(resolved);
+  return resolved;
+}
+
 /** Runs `worker` over `items` with at most `limit` in flight. */
 async function mapWithConcurrency<T>(
   items: T[],
@@ -144,6 +208,12 @@ export async function runPlan(
   plan: { state: ParallelPlanState; prompts: Map<string, string> },
   emit?: PlanEmitter,
 ): Promise<ParallelPlanState> {
+  // Staged rollout: the native engine is opt-in so a regression in lane
+  // orchestration can be rolled back by flipping one env var, without a deploy.
+  if (USE_NATIVE_ENGINE) {
+    return runPlanOnEngine(plan, emit);
+  }
+
   const entry: PlanEntry = {
     state: plan.state,
     prompts: plan.prompts,
