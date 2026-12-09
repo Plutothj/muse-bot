@@ -204,20 +204,35 @@ export async function upsertFact(input: FactUpsertInput): Promise<{
     return previous;
   });
 
-  return {
-    fact: {
-      id,
-      category: input.category,
-      factKey: input.factKey,
-      content: input.content,
-      confidence,
-      visibility,
-      sourceRef: input.sourceRef,
-      status: 'active',
-      updatedAt,
-    },
-    superseded,
+  const fact: MemoryFact = {
+    id,
+    category: input.category,
+    factKey: input.factKey,
+    content: input.content,
+    confidence,
+    visibility,
+    sourceRef: input.sourceRef,
+    status: 'active',
+    updatedAt,
   };
+
+  // Keep the vector index in step with the row without making the write depend
+  // on an embedding call: a provider outage must not lose a fact the user just
+  // stated. A failed embed is picked up by the backfill pass.
+  if (fact.content.trim().length > 0) {
+    void import('../services/factRecall.js')
+      .then(({ indexFact }) => indexFact(fact))
+      .catch((error) => console.warn('[memory] fact index failed', error));
+  }
+  // The superseded row must stop matching, or a value the user just replaced
+  // keeps getting recalled.
+  if (superseded) {
+    void import('../services/factRecall.js')
+      .then(({ unindexFact }) => unindexFact(superseded.id))
+      .catch((error) => console.warn('[memory] superseded unindex failed', error));
+  }
+
+  return { fact, superseded };
 }
 
 export async function listFacts(input?: {

@@ -128,8 +128,13 @@ async function nightlyMemoryTidy(): Promise<void> {
     // offering a button that can only fail.
     const { expireStaleAudits } = await import('./rollbackEngine.js');
     const expired = await expireStaleAudits();
+    // Repair the fact vector index: rows written while the embedding provider
+    // was down, plus everything created before semantic recall existed, would
+    // otherwise never become searchable.
+    const { backfillFactVectors } = await import('./factRecall.js');
+    const vectors = await backfillFactVectors();
     console.log(
-      `[cron] nightly memory tidy done (new skill candidates: ${crystal.created}, purged episodes: ${purged}, expired audits: ${expired})`,
+      `[cron] nightly memory tidy done (new skill candidates: ${crystal.created}, purged episodes: ${purged}, expired audits: ${expired}, fact vectors: ${vectors.indexed})`,
     );
   } catch (error) {
     console.warn('[cron] nightly memory tidy failed', error);

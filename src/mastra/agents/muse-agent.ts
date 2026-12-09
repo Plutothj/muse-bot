@@ -1,6 +1,7 @@
 import { Agent } from '@mastra/core/agent';
 import { Memory } from '@mastra/memory';
-import { LibSQLStore } from '@mastra/libsql';
+import { ModelRouterEmbeddingModel } from '@mastra/core/llm';
+import { LibSQLStore, LibSQLVector } from '@mastra/libsql';
 import { ToolCallFilter } from '@mastra/core/processors';
 
 import { defaultModel, fastModel } from '../config.js';
@@ -35,13 +36,59 @@ import { uiTools } from '../tools/uiTools.js';
  * The Observer/Reflector run on the fast tier: summarizing is mechanical work
  * and should never cost frontier prices.
  */
+const memoryUrl = process.env.TURSO_DATABASE_URL ?? 'file:./mastra.db';
+const memoryAuthToken = process.env.TURSO_AUTH_TOKEN;
+
+/**
+ * Embedding model shared by conversation recall and fact recall.
+ *
+ * Both must use the SAME model: vectors from different models are not
+ * comparable, and mixing them silently produces confident nonsense. Defined
+ * once here and imported by `memoryRetriever` for that reason.
+ */
+export const MEMORY_EMBEDDING_MODEL =
+  process.env.KNOWLEDGE_EMBEDDING_MODEL ?? 'tencent-tokenhub/kinfra-text-embedding-4b';
+
+export const memoryEmbedder = new ModelRouterEmbeddingModel(MEMORY_EMBEDDING_MODEL);
+
 const memory = new Memory({
   storage: new LibSQLStore({
     id: 'muse-agent-memory',
-    url: process.env.TURSO_DATABASE_URL ?? 'file:./mastra.db',
-    authToken: process.env.TURSO_AUTH_TOKEN,
+    url: memoryUrl,
+    authToken: memoryAuthToken,
   }),
+  /**
+   * Vector store for Mastra's own semantic recall.
+   *
+   * Same file as `storage` so a message and its embedding can never be split
+   * across two databases by a partial write.
+   */
+  vector: new LibSQLVector({
+    id: 'muse-agent-vector',
+    url: memoryUrl,
+    authToken: memoryAuthToken,
+  }),
+  embedder: memoryEmbedder,
   options: {
+    /**
+     * Semantic recall over conversation messages — Mastra's built-in, enabled
+     * rather than reimplemented.
+     *
+     * `topK: 4` with `messageRange: 1` keeps the injected block small: the point
+     * is to recover "we decided X three weeks ago", not to replay the archive.
+     * `scope: 'resource'` searches every thread of this user, which is what makes
+     * a detail from a side conversation available in the main one.
+     *
+     * This is NOT the same thing as `memoryRetriever`: that one scores our
+     * `memory_facts` rows, which Mastra has no visibility into. The two are
+     * complementary — this recalls what was *said*, that recalls what was
+     * *concluded*.
+     */
+    semanticRecall: {
+      topK: 4,
+      messageRange: 1,
+      scope: 'resource',
+    },
     observationalMemory: {
       enabled: true,
       model: fastModel,

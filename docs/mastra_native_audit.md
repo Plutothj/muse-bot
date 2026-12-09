@@ -53,7 +53,53 @@ const memory = new Memory({
 
 ---
 
-## 三、检查后保留自研（附理由，勿再误判）
+## 三、已完成：语义召回（原「待评估」唯一项）
+
+审计时列出的最后一项真实重复——`memoryRetriever` 的 2-gram 关键词匹配——已处理。这里有一个容易混淆的点，必须说清：
+
+**Mastra 的 `SemanticRecall` 与我们的 `memory_facts` 召回不是同一个东西。**
+
+| | 检索对象 | 归属 |
+| :--- | :--- | :--- |
+| Mastra `SemanticRecall` | **对话消息**（用户与 agent 说过的话） | Mastra 拥有该表，改配置即生效 |
+| `services/factRecall.ts` | **`memory_facts` 业务行**（抽取器与用户控制台写入的结论） | 我们的表，Mastra 无可见性 |
+
+两者互补而非替代：前者召回「说过什么」，后者召回「得出过什么结论」。所以是**两层都接**：
+
+### 4.1 对话消息：直接开启原生能力
+
+`muse-agent.ts` 挂上 `LibSQLVector` + `embedder`（复用同一个 embedding 模型），并开启：
+
+```ts
+semanticRecall: { topK: 4, messageRange: 1, scope: 'resource' }
+```
+
+`scope: 'resource'` 让侧边对话里的细节在主对话中也可召回。
+
+### 4.2 事实表：向量召回替代 2-gram
+
+新增 `services/factRecall.ts`，用 `LibSQLVector` + 共享 embedder 做事实向量检索：
+
+- `recallFactIds()` 返回 **null**（而非 `[]`）表示向量链路不可用，调用方据此回退到关键词；空数组意味着「问了，确实没匹配」——这是两种不同语义，不能混。
+- 结果按 `candidates` 白名单过滤，避免已删除/被取代的事实因残留向量而「复活」。
+- 最低相似度 `0.5`，防止噪声被当成上下文。
+- 索引维度从 embedder 首次输出动态读取（实测 **2560**），换模型不需改代码。
+
+写入侧已联动：`upsertFact` 后异步索引新事实并卸载被取代事实的向量；失败不影响写入（下次回填修复）。夜间 tidy 挂 `backfillFactVectors()` 修复历史数据。
+
+### 4.3 验证结果
+
+| 验证项 | 结果 |
+| :--- | :--- |
+| embedder 可用性 | ✅ 2560 维正常返回 |
+| 索引创建 | ✅ `created index muse_memory_facts (dim=2560)` |
+| 存量回填 | ✅ `backfilled 1 fact vectors` |
+| **语义召回（真实改写测试）** | ✅ 用「生化检查结果有异常该注意什么饮食？」召回「体检报告显示血常规指标偏高」——两句话无任何 2-gram 重合 |
+| `semanticRecall` 配置生效 | ✅ 缺 vector 时 Mastra 直接抛 `Semantic recall requires a vector store`，证明配置被读取 |
+
+---
+
+## 四、仍保留自研（附理由，勿再误判）
 
 | 自研项 | 为什么内置的不够用 |
 | :--- | :--- |
@@ -66,17 +112,18 @@ const memory = new Memory({
 
 ---
 
-## 四、待评估（下一轮）
+## 五、待评估（下一轮）
 
 | 项 | 现状 | 建议 |
 | :--- | :--- | :--- |
-| `memoryRetriever` 的 2-gram 召回 | 关键词子串匹配，中文同义词召回差 | 接 `SemanticRecall` + `LibSQLVector`（`@mastra/libsql` 已有），用 `recall({ vectorSearchString })` 替代 `scoreFact`。`embedder` 已配好（`kinfra-text-embedding-4b`）。 |
 | `tokenBudget` 的单次 run 上限 | 与内置 `TokenLimiter` 功能重叠 | 保留每日账本（Mastra 无此概念），单次 run 的 token 上限改由 `TokenLimiter` 承担；`TokenCostControl` 不能替代，它依赖 observability 的异步指标，且本项目用人民币计价。 |
 | `services/memoryImport.ts` | 自研归档解析 | 一次性迁移场景，不是常态路径；可保留。 |
 
+> `memoryRetriever` 的 2-gram 召回已移出本表——见第三节。
+
 ---
 
-## 五、验收
+## 六、验收
 
 ```bash
 pnpm tsc --noEmit          # 通过（前后端均无输出）

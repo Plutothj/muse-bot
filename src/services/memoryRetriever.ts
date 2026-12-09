@@ -13,6 +13,7 @@ import {
 } from '../storage/memory.js';
 import type { MemoryFact } from '../types/memory.js';
 import { buildMemoryFiles } from './memoryFiles.js';
+import { recallFactIds } from './factRecall.js';
 
 /**
  * The user-authored mirrors that the model should treat as ground truth.
@@ -58,11 +59,13 @@ async function readMemoryMirrors(): Promise<Array<{ name: string; content: strin
  * The block is split into a static half (safe in the cached prompt prefix) and a
  * dynamic half (query-dependent, injected next to the user turn).
  *
- * ## Upgrade path
+ * ## Recall strategy
  *
- * `SemanticRecall` (@mastra/memory) + `LibSQLVector` would replace the 2-gram
- * keyword scorer below with embedding search. `scoreFact` is deliberately
- * isolated so that swap stays local.
+ * `memory_facts` recall is semantic (`factRecall.ts`, LibSQLVector + the shared
+ * embedder) with the 2-gram scorer kept as an offline fallback. Mastra's own
+ * `SemanticRecall` is enabled separately on `museAgent` and covers a different
+ * target — past conversation messages rather than stored facts. Both run; see
+ * the header of `factRecall.ts` for why they are not the same feature.
  */
 
 const CORE_LINE_BUDGET = 16;
@@ -169,15 +172,32 @@ export async function retrieveMemory(input: {
   const usableFacts = allFacts.filter((fact) => fact.content.trim().length > 0);
 
   const coreIds = new Set(usableCore.map((fact) => fact.id));
+  const candidates = usableFacts.filter((fact) => !coreIds.has(fact.id));
   const terms = termList(input.query ?? '');
 
-  const recalledFacts = usableFacts
-    .filter((fact) => !coreIds.has(fact.id))
-    .map((fact) => ({ fact, score: scoreFact(fact, terms) }))
-    .filter((entry) => entry.score > 0.3)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5)
-    .map((entry) => entry.fact);
+  /**
+   * Semantic first, keywords second.
+   *
+   * The old scorer was pure 2-gram substring matching, so a paraphrase recalled
+   * nothing: asking about "体检报告" could not surface a stored "血常规指标".
+   * `recallFactIds` returns null (not []) when the vector path is unavailable,
+   * which is the signal to fall back rather than conclude there were no matches.
+   */
+  const semantic = input.query ? await recallFactIds(input.query, candidates, 5) : null;
+  const recalledFacts =
+    semantic === null
+      ? candidates
+          .map((fact) => ({ fact, score: scoreFact(fact, terms) }))
+          .filter((entry) => entry.score > 0.3)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 5)
+          .map((entry) => entry.fact)
+      : (() => {
+          const byId = new Map(candidates.map((fact) => [fact.id, fact]));
+          return semantic
+            .map((hit) => byId.get(hit.id))
+            .filter((fact): fact is (typeof candidates)[number] => Boolean(fact));
+        })();
 
   // Recency-decayed episode recall; bias toward the city we are in right now.
   const episodesScored = episodes
