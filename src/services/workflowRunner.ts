@@ -126,7 +126,7 @@ async function runWorkflowSequential(
       });
       const result = await agent.generate(
         `你正在执行用户自定义自动化「${workflow.name}」的步骤：${step.label}。${step.prompt ?? ''}`,
-        { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' } } as never,
+        { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' }, maxSteps: 16 } as never,
       );
       const text = String(result.text ?? '').trim();
       if (text) outputs.push(text);

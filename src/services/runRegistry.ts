@@ -24,17 +24,43 @@ export type ActiveRun = {
   label?: string;
 };
 
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 /**
- * Tier limits from the circuit-breaker spec: step ceiling / wall clock / token
- * ceiling. `heavy` covers multi-tool research and builder work.
+ * Per-turn budgets: step ceiling / wall clock / token ceiling.
+ *
+ * Each user message starts a fresh run with its own step budget (not shared
+ * across conversation history). `RunLoopGuard` already breaks duplicate calls
+ * and error streaks, so these limits stay generous enough for multi-tool
+ * research, memory updates, and step-by-step Android UI automation.
+ * Override via `MUSE_MAX_STEPS_{FAST,STANDARD,HEAVY,ANDROID}` if needed.
  */
 export const TIER_LIMITS: Record<RunTier, { maxSteps: number; timeoutMs: number; maxTokens: number }> = {
-  // Fast turns can still invoke WorkingMemory (`updateWorkingMemory`) plus a
-  // lightweight lookup before answering, so 4 steps starved the final prose turn.
-  fast: { maxSteps: 6, timeoutMs: 40_000, maxTokens: 24_000 },
-  standard: { maxSteps: 12, timeoutMs: 90_000, maxTokens: 60_000 },
-  heavy: { maxSteps: 16, timeoutMs: 180_000, maxTokens: 150_000 },
-  android: { maxSteps: 16, timeoutMs: 180_000, maxTokens: 150_000 },
+  fast: {
+    maxSteps: envPositiveInt('MUSE_MAX_STEPS_FAST', 12),
+    timeoutMs: 60_000,
+    maxTokens: 50_000,
+  },
+  standard: {
+    maxSteps: envPositiveInt('MUSE_MAX_STEPS_STANDARD', 25),
+    timeoutMs: 150_000,
+    maxTokens: 120_000,
+  },
+  heavy: {
+    maxSteps: envPositiveInt('MUSE_MAX_STEPS_HEAVY', 40),
+    timeoutMs: 300_000,
+    maxTokens: 250_000,
+  },
+  android: {
+    maxSteps: envPositiveInt('MUSE_MAX_STEPS_ANDROID', 45),
+    timeoutMs: 300_000,
+    maxTokens: 250_000,
+  },
 };
 
 const activeRuns = new Map<string, ActiveRun>();

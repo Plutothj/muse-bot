@@ -84,7 +84,7 @@ export const planTrip = createTool({
       // answered from a guess. The step budget covers resolve → per-leg routes
       // → alarm → feed, which exceeds the default 5.
       const result = await agent.generate(withSubAgentContext(prompt), {
-        maxSteps: 12,
+        maxSteps: 20,
       } as never);
 
       const summary = String(result.text ?? '').trim();

@@ -154,7 +154,7 @@ const runOneStep = createStep({
       ]
         .filter(Boolean)
         .join('\n') + approvalNote,
-      { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' } } as never,
+      { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' }, maxSteps: 16 } as never,
     );
 
     const text = String(result.text ?? '').trim();

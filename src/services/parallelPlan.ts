@@ -100,10 +100,10 @@ const MAX_GLOBAL_LANES = 5;
  * One step = one model call plus the tools it invokes.
  */
 export const LANE_MAX_STEPS: Record<PlanAgent, number> = {
-  research: 12,
-  builder: 15,
-  finance: 8,
-  android: 12,
+  research: 24,
+  builder: 30,
+  finance: 18,
+  android: 35,
 };
 
 /** Upstream text injected into a dependent lane, capped to protect the prompt. */
