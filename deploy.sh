@@ -13,6 +13,7 @@
 #   ./deploy.sh --domain api.example.com --proxy caddy   # bundled Caddy
 #   ./deploy.sh --domain api.example.com                 # auto-detect
 #   ./deploy.sh --domain api.example.com --cn            # use DaoCloud/npmmirror images
+#   ./deploy.sh --domain api.example.com --no-minio      # sandbox-workspace uploads
 #   ./deploy.sh                             # redeploy after git pull
 #   ./deploy.sh --no-build                  # restart without rebuilding
 #   ./deploy.sh --logs                      # tail app (+ caddy) logs
@@ -41,6 +42,7 @@ ACTION="deploy"
 DOMAIN_ARG=""
 PROXY_MODE="auto"
 CN_MIRRORS=0
+NO_MINIO=0
 NO_BUILD=0
 ALLOW_LOCALHOST=0
 PULL_CODE=0
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --nginx) PROXY_MODE="nginx"; shift ;;
     --caddy) PROXY_MODE="caddy"; shift ;;
     --cn) CN_MIRRORS=1; shift ;;
+    --no-minio) NO_MINIO=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --allow-localhost) ALLOW_LOCALHOST=1; shift ;;
     --pull) PULL_CODE=1; shift ;;
@@ -117,12 +120,12 @@ compose() {
 
 if [[ "$ACTION" == "down" ]]; then
   log "Stopping the stack (volumes are kept)"
-  "${COMPOSE[@]}" --profile caddy down --remove-orphans
+  "${COMPOSE[@]}" --profile caddy --profile minio down --remove-orphans
   exit 0
 fi
 
 if [[ "$ACTION" == "logs" ]]; then
-  "${COMPOSE[@]}" --profile caddy logs -f --tail=200 app caddy
+  "${COMPOSE[@]}" --profile caddy --profile minio logs -f --tail=200 app caddy minio
   if command -v nginx >/dev/null 2>&1; then
     printf '\n[deploy] nginx logs are outside Docker: sudo journalctl -u nginx -f\n' >&2
   fi
@@ -318,6 +321,33 @@ if [[ "$PROXY_MODE" == "caddy" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# MinIO is optional; uploads fall back to the sandbox workspace when its image
+# cannot be reached. This keeps the deploy alive on networks where several
+# Docker Hub mirrors return 403.
+# ---------------------------------------------------------------------------
+USE_MINIO=1
+if [[ $NO_MINIO -eq 1 ]]; then
+  USE_MINIO=0
+fi
+if [[ $USE_MINIO -eq 1 ]]; then
+  MINIO_IMAGE_VALUE="$(env_get MINIO_IMAGE)"
+  MINIO_IMAGE_VALUE="${MINIO_IMAGE_VALUE:-minio/minio:latest}"
+  if ! timeout 25 docker manifest inspect "$MINIO_IMAGE_VALUE" >/dev/null 2>&1; then
+    warn "MinIO image '$MINIO_IMAGE_VALUE' is unreachable; uploads will use the sandbox workspace."
+    USE_MINIO=0
+  fi
+fi
+
+if [[ $USE_MINIO -eq 1 ]]; then
+  env_set MUSE_MINIO_ENDPOINT "http://minio:9000"
+  COMPOSE_EXTRA+=(--profile minio)
+  log "Object storage: MinIO enabled"
+else
+  env_set MUSE_MINIO_ENDPOINT ""
+  log "Object storage: disabled (uploads stored in the AIO sandbox workspace)"
+fi
+
+# ---------------------------------------------------------------------------
 # Pre-flight
 # ---------------------------------------------------------------------------
 if [[ $PULL_CODE -eq 1 ]]; then
@@ -382,7 +412,10 @@ if [[ $NO_BUILD -eq 0 ]]; then
   UP_ARGS+=(--build)
 fi
 
-PULL_SERVICES=(sandbox minio)
+PULL_SERVICES=(sandbox)
+if [[ $USE_MINIO -eq 1 ]]; then
+  PULL_SERVICES+=(minio)
+fi
 if [[ "$PROXY_MODE" == "caddy" ]]; then
   PULL_SERVICES+=(caddy)
 fi
@@ -390,9 +423,33 @@ log "Pulling runtime images: ${PULL_SERVICES[*]}"
 if ! compose pull "${PULL_SERVICES[@]}"; then
   warn "Image pull failed. For a restricted network:"
   warn "  rerun with --cn to use fully-qualified DaoCloud/npmmirror images, or"
+  warn "  rerun with --no-minio if only the MinIO image is blocked, or"
   warn "  sudo ./scripts/setup-docker-mirror.sh --replace https://docker.m.daocloud.io https://docker.1ms.run"
   warn "  or set NODE_IMAGE/MINIO_IMAGE/SANDBOX_IMAGE/CADDY_IMAGE in .env"
   exit 1
+fi
+
+if [[ $USE_MINIO -eq 1 ]]; then
+  log "Starting MinIO first"
+  compose up -d minio
+  MINIO_CID="$(compose ps -q minio || true)"
+  MINIO_HEALTHY=0
+  if [[ -n "$MINIO_CID" ]]; then
+    for _ in $(seq 1 45); do
+      STATUS="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$MINIO_CID" 2>/dev/null || echo missing)"
+      case "$STATUS" in
+        healthy) MINIO_HEALTHY=1; break ;;
+        unhealthy|exited|dead)
+          compose logs --tail=80 minio
+          die "MinIO became $STATUS."
+          ;;
+      esac
+      sleep 2
+    done
+  fi
+  if [[ $MINIO_HEALTHY -ne 1 ]]; then
+    warn "MinIO health check did not turn healthy; continuing, but uploads may fall back/fail."
+  fi
 fi
 
 log "Starting stack: compose ${UP_ARGS[*]}"
@@ -481,6 +538,7 @@ cat <<EOF
   WS:       wss://$DOMAIN/v1/ws?deviceId=...
   App env:  EXPO_PUBLIC_API_URL=https://$DOMAIN
   Proxy:    $PROXY_MODE (upstream 127.0.0.1:$APP_PORT)
+  Storage:  $([[ $USE_MINIO -eq 1 ]] && echo "MinIO" || echo "sandbox workspace (MinIO disabled)")
 
   Auth:     BOT_API_TOKEN is set. Enter the same value in
             Muse → 设置 → 系统与诊断 → 服务器.
