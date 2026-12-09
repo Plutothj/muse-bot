@@ -64,6 +64,24 @@ type PendingCall = {
 const sockets = new Map<string, DeviceSocket>();
 const pendingCalls = new Map<string, PendingCall>();
 
+/**
+ * Comms dry run (test only).
+ *
+ * When enabled through `/v1/test/comms-dry-run`, SMS and call dispatch still
+ * passes every approval and number-screening check, but the final frame never
+ * reaches the phone. E2E runs can assert the whole chain without messaging a
+ * real person.
+ */
+let commsDryRun = false;
+
+export function setCommsDryRun(enabled: boolean): void {
+  commsDryRun = Boolean(enabled);
+}
+
+export function isCommsDryRun(): boolean {
+  return commsDryRun;
+}
+
 /** Serializes screen-driving automation so parallel agents cannot fight. */
 let screenQueue: Promise<unknown> = Promise.resolve();
 const SCREEN_TOOLS = new Set(['device.android_phone_use']);
@@ -211,6 +229,16 @@ export async function invokeDeviceTool(
     preApproved?: boolean;
   },
 ): Promise<DeviceToolResult> {
+  if (commsDryRun && (call.tool === 'device.send_sms' || call.tool === 'device.place_call')) {
+    return {
+      ok: true,
+      result: {
+        message: `[dry-run] ${call.tool} 已通过审批校验，未发送至运营商`,
+        data: { dryRun: true, tool: call.tool, args: call.args },
+      },
+    };
+  }
+
   const device = [...sockets.values()].find((socket) => socket.isPrimary);
   if (!device) {
     throw new Error('device_offline: 没有在线的主设备，无法调用手机能力');

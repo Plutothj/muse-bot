@@ -6,8 +6,9 @@ import { newApprovalId, waitForApproval, pendingApprovalCount } from '../service
 import { pushToClients } from '../services/serverPush.js';
 import { decideProactive } from '../services/proactiveEngine.js';
 import { readProactivity } from '../services/proactiveSettings.js';
-import { getLiveSnapshot } from '../services/liveContext.js';
-import type { ContextEventEnvelope } from '../types/context.js';
+import { getLiveSnapshot, setLiveSnapshot } from '../services/liveContext.js';
+import { isCommsDryRun, setCommsDryRun } from '../ws/deviceHub.js';
+import type { ContextEventEnvelope, LiveContextSnapshot } from '../types/context.js';
 
 /**
  * Diagnostics for end-to-end verification.
@@ -81,6 +82,53 @@ testing.post('/proactive/decide', async (c) => {
     now: body.nowIso ? new Date(body.nowIso) : undefined,
   });
   return c.json({ decision, settings });
+});
+
+/**
+ * Injects a partial live snapshot.
+ *
+ * The phone normally owns this state; a protocol test needs to say "the user is
+ * at these coordinates with this precision" without waiting for a real GPS fix.
+ * Nested groups are merged so a patch can carry just `location`.
+ */
+testing.post('/snapshot', async (c) => {
+  const patch = await c.req
+    .json<Partial<LiveContextSnapshot>>()
+    .catch(() => ({} as Partial<LiveContextSnapshot>));
+  const current = getLiveSnapshot();
+  const merged = {
+    ...(current ?? {}),
+    ...patch,
+    location: { ...(current?.location ?? {}), ...(patch.location ?? {}) },
+    motion: { ...(current?.motion ?? {}), ...(patch.motion ?? {}) },
+    health: { ...(current?.health ?? {}), ...(patch.health ?? {}) },
+    device: { ...(current?.device ?? {}), ...(patch.device ?? {}) },
+    calendarHint: { ...(current?.calendarHint ?? {}), ...(patch.calendarHint ?? {}) },
+  } as LiveContextSnapshot;
+  setLiveSnapshot(merged);
+  return c.json({ ok: true, snapshot: getLiveSnapshot() });
+});
+
+/**
+ * Turns SMS / call dispatch into a dry run.
+ *
+ * Approval checks and number screening still run in full; only the final hop to
+ * the phone is replaced with a synthetic success, so an E2E run cannot message
+ * a real person.
+ */
+testing.post('/comms-dry-run', async (c) => {
+  const body = (await c.req
+    .json<{ enabled?: boolean }>()
+    .catch(() => ({}))) as { enabled?: boolean };
+  setCommsDryRun(Boolean(body.enabled));
+  return c.json({ ok: true, commsDryRun: isCommsDryRun() });
+});
+
+/** Broadcasts an arbitrary server push, for asserting banner / card UI. */
+testing.post('/push', async (c) => {
+  const payload = await c.req.json().catch(() => ({}));
+  const delivered = pushToClients(payload as never);
+  return c.json({ ok: true, delivered });
 });
 
 export default testing;

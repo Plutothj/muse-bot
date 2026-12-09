@@ -26,6 +26,22 @@ const HIGH_RISK_TOOLS = [
   'device.calendar_delete_event',
 ];
 
+/**
+ * Action types that are high-risk on their own.
+ *
+ * `send_sms` / `place_call` must not rely on the model putting the tool name in
+ * `details`: an approval created with only an actionType would otherwise be
+ * downgradeable to a standing grant.
+ */
+const HIGH_RISK_ACTION_TYPES = new Set([
+  'payment',
+  'send_sms',
+  'place_call',
+  'reply_notification',
+  'calendar_delete_event',
+  'calendar_delete',
+]);
+
 export function isHighRiskApproval(approval: {
   actionType?: string;
   payload?: Record<string, unknown> | null;
@@ -36,7 +52,7 @@ export function isHighRiskApproval(approval: {
   };
 
   if (payload.riskLevel === 'high') return true;
-  if (approval.actionType === 'payment') return true;
+  if (approval.actionType && HIGH_RISK_ACTION_TYPES.has(approval.actionType)) return true;
 
   const haystack = (payload.details ?? [])
     .map((detail) => `${detail?.label ?? ''} ${detail?.value ?? ''}`)

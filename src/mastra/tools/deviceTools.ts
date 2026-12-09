@@ -17,6 +17,7 @@ const DEVICE_TOOLS = [
   'device.get_device_status',
   'device.get_current_city',
   'device.get_precise_location',
+  'device.location_diagnostics',
   'device.read_health_summary',
   'device.schedule_local_reminder',
   'device.open_deep_link',
@@ -34,6 +35,9 @@ const DEVICE_TOOLS = [
   'device.place_call',
   'device.reply_notification',
   'device.get_usage_summary',
+  'device.read_call_log',
+  'device.list_installed_apps',
+  'device.read_recent_screenshot',
   'device.android_phone_use',
   'device.android_permission_status',
 ] as const;
@@ -97,7 +101,11 @@ const deviceToolSchema = z.object({
         ' device.speak_briefing: { text }（会把 text 真正读出来）；' +
         ' device.create_shopping_checklist: { title, items: string[] }（items 必填）；' +
         ' device.toggle_checklist_item: { checklistId, itemId }；' +
-        ' device.open_deep_link: { url }',
+        ' device.open_deep_link: { url }；' +
+        ' device.read_call_log: { limit?, type?: "missed" | "all" }（未接来电默认 type=missed；只读，不需要 approvalId）；' +
+        ' device.list_installed_apps: { query? }（返回可启动应用的名称与包名，用于精准打开目标 App）；' +
+        ' device.read_recent_screenshot: {}（读取最新一张截图并在本机 OCR，返回识别文字，不生成 approvalId）；' +
+        ' device.location_diagnostics: {}（定位失败时先调用：返回权限、总开关、GPS/网络可用性、最后缓存年龄与本次读取结果）',
     ),
   approvalId: z
     .string()

@@ -12,7 +12,9 @@
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "smoke:memory": "node scripts/memory-audit-smoke.mjs",
-    "smoke:workflow": "tsx --env-file=.env scripts/workflow-checkpoint-smoke.mjs"
+    "smoke:workflow": "tsx --env-file=.env scripts/workflow-checkpoint-smoke.mjs",
+    "test:e2e": "vitest run --config vitest.config.ts",
+    "test:e2e:watch": "vitest --config vitest.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1185.0",
@@ -44,6 +46,7 @@
     "@types/ws": "^8.18.2",
     "drizzle-kit": "^0.31.11",
     "tsx": "^4.23.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }
