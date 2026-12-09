@@ -21,8 +21,15 @@ const CATEGORY_ORDER = ['identity', 'preference', 'relationship', 'habit', 'proj
 function renderFacts(facts: MemoryFact[]): string {
   const lines: string[] = ['# MEMORY.md', '', '> 由 Muse 自动整理；你可以直接编辑，编辑后会作为最高可信度记忆。', ''];
 
+  // A fact with blank content is not a fact. These rows survive when the user
+  // clears a slot — deleting 常驻地 leaves home_city holding an empty string.
+  // Rendering it produced "- **home_city**：（私密 · 已确认）", i.e. an empty
+  // value tagged as confirmed, and the agent filled that gap with whatever stale
+  // city the context snapshot still carried.
+  const present = facts.filter((fact) => fact.content.trim().length > 0);
+
   for (const category of CATEGORY_ORDER) {
-    const group = facts.filter((fact) => fact.category === category);
+    const group = present.filter((fact) => fact.category === category);
     if (group.length === 0) continue;
     lines.push(`## ${CATEGORY_LABELS[category]}`, '');
     for (const fact of group) {
@@ -36,7 +43,7 @@ function renderFacts(facts: MemoryFact[]): string {
     lines.push('');
   }
 
-  if (facts.length === 0) lines.push('_还没有沉淀任何长期记忆。_', '');
+  if (present.length === 0) lines.push('_还没有沉淀任何长期记忆。_', '');
   return lines.join('\n');
 }
 

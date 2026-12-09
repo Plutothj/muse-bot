@@ -15,7 +15,7 @@ import { ingestUploadedText } from './mastra/knowledge.js'
 import { listDevices, notifyAll, registerDevice } from './storage/events.js'
 import { getAgentStatus, updateAgentStatus } from './services/agentStatus.js'
 import { ingestContextEvents } from './services/contextIngest.js'
-import { getLiveSnapshot } from './services/liveContext.js'
+import { getLiveSnapshot, setLiveSnapshot } from './services/liveContext.js'
 import { chatStreamHandler } from './services/chatStream.js'
 import { ensureMainThread } from './storage/spaces.js'
 import { initSchema } from './db/bootstrap.js'
@@ -305,6 +305,27 @@ app.post('/v1/context/events', async (c) => {
 })
 
 app.get('/v1/context/snapshot', (c) => c.json(getLiveSnapshot() ?? {}))
+
+/**
+ * Snapshot push from the device.
+ *
+ * The app has always called `pushContextSnapshot()` on foreground and after a
+ * sensor sync, but only the GET half of this route existed — every push 404'd
+ * silently and the cloud kept serving whatever the very first seed contained.
+ * That is why the agent reported a city and battery percentage that had not been
+ * true for hours.
+ */
+app.post('/v1/context/snapshot', async (c) => {
+  const body = await c.req
+    .json<{ snapshot?: Record<string, unknown> }>()
+    .catch(() => ({}) as { snapshot?: Record<string, unknown> })
+  const snapshot = body.snapshot
+  if (!snapshot || typeof snapshot !== 'object') {
+    return c.json({ error: 'snapshot is required' }, 400)
+  }
+  setLiveSnapshot(snapshot as never)
+  return c.json({ ok: true })
+})
 
 // Connected device diagnostics (WS hub, not Expo tokens).
 app.get('/v1/devices/connected', (c) =>

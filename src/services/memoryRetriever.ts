@@ -88,10 +88,16 @@ export async function retrieveMemory(input: {
     readMemoryMirrors(),
   ]);
 
-  const coreIds = new Set(core.map((fact) => fact.id));
+  // Blank facts are cleared slots, not knowledge (see memoryFiles.renderFacts).
+  // Keeping them here made the model see an empty, "confirmed" home_city and
+  // then fill it in from whatever stale city the snapshot still carried.
+  const usableCore = core.filter((fact) => fact.content.trim().length > 0);
+  const usableFacts = allFacts.filter((fact) => fact.content.trim().length > 0);
+
+  const coreIds = new Set(usableCore.map((fact) => fact.id));
   const terms = termList(input.query ?? '');
 
-  const recalledFacts = allFacts
+  const recalledFacts = usableFacts
     .filter((fact) => !coreIds.has(fact.id))
     .map((fact) => ({ fact, score: scoreFact(fact, terms) }))
     .filter((entry) => entry.score > 0.3)
@@ -149,7 +155,7 @@ export async function retrieveMemory(input: {
 
   return {
     text: lines.join('\n') || '暂无长期记忆摘要',
-    coreFacts: core,
+    coreFacts: usableCore,
     recalledFacts,
     recentEpisodes: episodesScored.map((episode) => ({
       summary: episode.summary,
