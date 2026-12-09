@@ -32,6 +32,7 @@ import { pendingApprovalCount, settleApproval } from '../services/approvalBroker
 import { recordAction } from '../services/rollbackEngine.js';
 import { searchAll } from '../storage/search.js';
 import { pushToClients } from '../services/serverPush.js';
+import { isHighRiskRecord } from '../services/approvalRisk.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
 import { setPendingApprovalCount } from '../services/agentStatus.js';
 import {
@@ -173,7 +174,23 @@ spaces.post('/approvals/:id/resolve', async (c) => {
   const approval = await getApproval(id);
   if (!approval) return c.json({ error: 'approval not found' }, 404);
 
-  const scope = body.scope ?? 'once';
+  /**
+   * Scope is decided here, not by the client.
+   *
+   * A high-risk action (SMS, call, notification reply, calendar delete, payment)
+   * must never become a standing grant: the next occurrence could be a different
+   * person and would then execute with no card at all. The card already hides
+   * "always", and this is the second guard — a crafted request or an older
+   * client cannot talk the server into it.
+   */
+  const highRisk = isHighRiskRecord(approval);
+  const requestedScope = body.scope ?? 'once';
+  const scope = highRisk ? 'once' : requestedScope;
+  if (highRisk && requestedScope !== 'once') {
+    console.warn(
+      `[approval] ${id} is high-risk; downgraded requested scope "${requestedScope}" to "once"`,
+    );
+  }
 
   /**
    * Idempotency first, against the database.

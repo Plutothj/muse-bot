@@ -17,6 +17,7 @@ import {
 } from '../../services/approvalBroker.js';
 import { pushToClients } from '../../services/serverPush.js';
 import { getAgentStatus, setPendingApprovalCount } from '../../services/agentStatus.js';
+import { isHighRiskApproval } from '../../services/approvalRisk.js';
 import { notifyAll } from '../../storage/events.js';
 import { publishParallelPlan, planFromInput } from '../../services/parallelPlan.js';
 import { createWorkflowFromProposal } from '../../services/workflowRunner.js';
@@ -82,9 +83,19 @@ export const requestUserApproval = createTool({
     approvalId: z.string(),
   }),
   execute: async (input, context) => {
+    const highRisk = isHighRiskApproval({
+      actionType: input.actionType,
+      payload: { riskLevel: input.riskLevel, details: input.details },
+    });
+    // No standing grant for high risk: an "always allow" given for one SMS would
+    // let the next one — to a different person — go out without a card.
+    const scopes = highRisk ? ['once'] : input.allowedScopes;
+
     // A standing "always" grant turns this into an instant yes: the user already
     // said this category of action does not need a card again today.
-    const standing = await findStandingApproval({ actionType: input.actionType });
+    const standing = highRisk
+      ? null
+      : await findStandingApproval({ actionType: input.actionType });
     if (standing) {
       return {
         approved: true,
@@ -106,7 +117,7 @@ export const requestUserApproval = createTool({
         serviceName: input.serviceName,
         riskLevel: input.riskLevel,
         details: input.details,
-        allowedScopes: input.allowedScopes,
+        allowedScopes: scopes,
       },
     });
 
@@ -124,7 +135,8 @@ export const requestUserApproval = createTool({
         title: input.title,
         riskLevel: input.riskLevel,
         details: input.details,
-        allowedScopes: input.allowedScopes,
+        // Sanitised: a high-risk card must not offer a standing grant.
+        allowedScopes: scopes,
         selectedScope: 'once',
         status: 'pending',
       },
