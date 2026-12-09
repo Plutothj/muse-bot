@@ -4,8 +4,8 @@
 #
 # Run as root:
 #   sudo ./scripts/setup-docker-mirror.sh
-#   sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com
 #   sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run
+#   sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com
 #
 # This edits /etc/docker/daemon.json (backing it up first) and restarts Docker.
 # Restarting Docker briefly restarts containers that have a restart policy.
@@ -23,8 +23,8 @@ fi
 
 MIRRORS=("$@")
 if [[ ${#MIRRORS[@]} -eq 0 ]]; then
-  # Tencent Cloud CVM internal mirror. Replace it if you are on another cloud.
-  MIRRORS=("https://mirror.ccs.tencentyun.com")
+  # DaoCloud public mirror; swap for one your network can reach.
+  MIRRORS=("https://docker.m.daocloud.io")
 fi
 
 for mirror in "${MIRRORS[@]}"; do

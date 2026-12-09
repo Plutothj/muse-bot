@@ -122,29 +122,38 @@ this script.
 
 ### Mainland China mirrors
 
-Docker Hub access can return 403/rate-limit/timeouts, and `pnpm install` can stall. The
-build defaults to `NPM_REGISTRY=https://registry.npmmirror.com`; override it in `.env` for
-another network.
-
-For Docker Hub, configure a working registry mirror once (this edits
-`/etc/docker/daemon.json`, backs it up and restarts Docker):
+Docker Hub/GHCR access can return 403, rate-limit or time out, and `pnpm install` can stall.
+The simplest path is `--cn`, which writes fully-qualified DaoCloud/npmmirror image names into
+`.env` so neither Docker Hub nor GHCR needs to be reachable:
 
 ```bash
-sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com
+./deploy.sh --domain api.example.com --proxy nginx --cn
 ```
 
-Tencent Cloud CVM uses the URL above; on other clouds pass a mirror your network can reach
-(e.g. `https://docker.m.daocloud.io`). Verify with `docker info | grep -A5 "Registry Mirrors"`.
-
-`registry-mirrors` only covers Docker Hub. The AIO Sandbox image comes from GHCR; if
-`ghcr.io/agent-infra/sandbox` is blocked, set a reachable mirror in `.env`:
+It fills these when empty:
 
 ```env
-SANDBOX_IMAGE=<your-ghcr-mirror>/agent-infra/sandbox:latest
+NPM_REGISTRY=https://registry.npmmirror.com
+NODE_IMAGE=docker.m.daocloud.io/library/node:24-bookworm-slim
+SANDBOX_IMAGE=ghcr.m.daocloud.io/agent-infra/sandbox:latest
+MINIO_IMAGE=docker.m.daocloud.io/minio/minio:latest
+CADDY_IMAGE=docker.m.daocloud.io/library/caddy:2-alpine
 ```
 
-`MINIO_IMAGE` and `CADDY_IMAGE` are also overridable if your mirror requires prefixed image
-names.
+Alternatively configure Docker Hub mirrors once (edits `/etc/docker/daemon.json`, backs it
+up and restarts Docker):
+
+```bash
+sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run
+docker info | grep -A5 "Registry Mirrors"
+```
+
+Tencent Cloud CVM can also use `https://mirror.ccs.tencentyun.com` when that hostname
+resolves inside the VPC. If a mirror returns 403 or fails DNS, remove it — a broken first
+mirror makes every Docker Hub pull fail.
+
+`registry-mirrors` only covers Docker Hub. `SANDBOX_IMAGE` (GHCR) and the other image
+variables are the escape hatch for blocked registries; `deploy.sh --cn` sets them for you.
 
 If `BOT_API_TOKEN` is set, call the API with `Authorization: Bearer <token>` (file links
 also accept `?token=`) and enter the same token in Muse → 设置 → 系统与诊断 → 服务器.

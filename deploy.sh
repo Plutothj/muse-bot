@@ -12,6 +12,7 @@
 #   ./deploy.sh --domain api.example.com --proxy nginx   # existing nginx
 #   ./deploy.sh --domain api.example.com --proxy caddy   # bundled Caddy
 #   ./deploy.sh --domain api.example.com                 # auto-detect
+#   ./deploy.sh --domain api.example.com --cn            # use DaoCloud/npmmirror images
 #   ./deploy.sh                             # redeploy after git pull
 #   ./deploy.sh --no-build                  # restart without rebuilding
 #   ./deploy.sh --logs                      # tail app (+ caddy) logs
@@ -39,6 +40,7 @@ COMPOSE=()
 ACTION="deploy"
 DOMAIN_ARG=""
 PROXY_MODE="auto"
+CN_MIRRORS=0
 NO_BUILD=0
 ALLOW_LOCALHOST=0
 PULL_CODE=0
@@ -75,6 +77,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --nginx) PROXY_MODE="nginx"; shift ;;
     --caddy) PROXY_MODE="caddy"; shift ;;
+    --cn) CN_MIRRORS=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --allow-localhost) ALLOW_LOCALHOST=1; shift ;;
     --pull) PULL_CODE=1; shift ;;
@@ -251,6 +254,22 @@ if [[ -z "$MINIO_PASS" || "$MINIO_PASS" == "museadmin123" ]]; then
   GENERATED_MARKERS+=("MINIO_ROOT_PASSWORD (internal object storage only)")
 fi
 
+if [[ $CN_MIRRORS -eq 1 ]]; then
+  # Fully-qualified mirrors bypass docker.io entirely, so a broken daemon
+  # registry-mirror (or blocked GHCR) cannot stop the deploy.
+  [[ -z "$(env_get NODE_IMAGE)" ]] && \
+    env_set NODE_IMAGE "docker.m.daocloud.io/library/node:24-bookworm-slim"
+  [[ -z "$(env_get MINIO_IMAGE)" ]] && \
+    env_set MINIO_IMAGE "docker.m.daocloud.io/minio/minio:latest"
+  [[ -z "$(env_get SANDBOX_IMAGE)" ]] && \
+    env_set SANDBOX_IMAGE "ghcr.m.daocloud.io/agent-infra/sandbox:latest"
+  [[ -z "$(env_get CADDY_IMAGE)" ]] && \
+    env_set CADDY_IMAGE "docker.m.daocloud.io/library/caddy:2-alpine"
+  [[ -z "$(env_get NPM_REGISTRY)" ]] && \
+    env_set NPM_REGISTRY "https://registry.npmmirror.com"
+  log "Enabled CN image mirrors (DaoCloud + npmmirror)"
+fi
+
 # ---------------------------------------------------------------------------
 # Reverse proxy mode + app port
 # ---------------------------------------------------------------------------
@@ -370,17 +389,19 @@ fi
 log "Pulling runtime images: ${PULL_SERVICES[*]}"
 if ! compose pull "${PULL_SERVICES[@]}"; then
   warn "Image pull failed. For a restricted network:"
-  warn "  sudo ./scripts/setup-docker-mirror.sh https://mirror.ccs.tencentyun.com"
-  warn "  or set SANDBOX_IMAGE/MINIO_IMAGE/CADDY_IMAGE in .env to a reachable mirror"
+  warn "  rerun with --cn to use fully-qualified DaoCloud/npmmirror images, or"
+  warn "  sudo ./scripts/setup-docker-mirror.sh https://docker.m.daocloud.io https://docker.1ms.run"
+  warn "  or set NODE_IMAGE/MINIO_IMAGE/SANDBOX_IMAGE/CADDY_IMAGE in .env"
   exit 1
 fi
 
 log "Starting stack: compose ${UP_ARGS[*]}"
 if ! compose "${UP_ARGS[@]}"; then
   warn "Build or start failed. Check:"
-  warn "  Docker Hub mirror: sudo ./scripts/setup-docker-mirror.sh <mirror-url>"
-  warn "  pnpm registry:    NPM_REGISTRY=https://registry.npmmirror.com in .env"
-  warn "  GHCR sandbox:     SANDBOX_IMAGE=<reachable-ghcr-mirror>/agent-infra/sandbox:latest"
+  warn "  CN images:       ./deploy.sh ... --cn (NODE/MINIO/SANDBOX/CADDY mirrors)"
+  warn "  Docker Hub:      sudo ./scripts/setup-docker-mirror.sh <mirror-url>"
+  warn "  pnpm registry:   NPM_REGISTRY=https://registry.npmmirror.com in .env"
+  warn "  GHCR sandbox:    SANDBOX_IMAGE=<reachable-ghcr-mirror>/agent-infra/sandbox:latest"
   exit 1
 fi
 

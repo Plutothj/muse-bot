@@ -1,4 +1,5 @@
-FROM node:24-bookworm-slim AS build
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE} AS build
 # China-friendly default; override with
 #   --build-arg NPM_REGISTRY=https://registry.npmjs.org
 ARG NPM_REGISTRY=https://registry.npmmirror.com
@@ -13,7 +14,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN pnpm build
 
-FROM node:24-bookworm-slim AS run
+FROM ${NODE_IMAGE} AS run
 RUN corepack enable && mkdir -p /app/data
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
