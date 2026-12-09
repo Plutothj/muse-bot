@@ -6,6 +6,7 @@ import {
   estimateRoute,
   geocodeAddress,
   searchNearby,
+  toGcj02,
 } from '../../services/amap.js';
 import { getUsableCoordinate } from '../../services/liveContext.js';
 import { findPlace, listPlaces, savePlace, PLACE_KEYS } from '../../storage/places.js';
@@ -109,12 +110,17 @@ export const planLeg = createTool({
     // this always preferred the live coordinate, so a planner that *knew* the
     // start (e.g. home) still failed when the phone had no fix and had to burn a
     // whole extra turn retrying with coordinates it already had.
+    //
+    // Explicit fromLat/fromLng come from `resolve_place` (already GCJ-02), but
+    // the live snapshot holds the phone's raw WGS-84 coordinate, so only that
+    // branch is converted before it reaches Amap.
+    const liveOrigin = getUsableCoordinate();
     const origin =
       input.fromLat !== undefined && input.fromLng !== undefined
         ? { lat: input.fromLat, lng: input.fromLng }
-        : input.fromCurrentLocation
-          ? getUsableCoordinate()
-          : getUsableCoordinate();
+        : liveOrigin
+          ? toGcj02(liveOrigin.lat, liveOrigin.lng)
+          : null;
 
     if (!origin) {
       return {
