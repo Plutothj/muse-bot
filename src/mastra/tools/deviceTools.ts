@@ -46,6 +46,7 @@ const deviceToolSchema = z.object({
     .default({})
     .describe(
       'Tool-specific arguments。' +
+        ' device.search_contact: { query }（query 只填人名，如「张三」；不要传整句话、不要带「的手机号」这类修饰，工具会返回该联系人的全部号码与邮箱）；' +
         ' device.schedule_local_reminder: { title, body?, atIso }（atIso 为 ISO 时间，缺省则 60 秒后）；' +
         ' device.speak_briefing: { text }（会把 text 真正读出来）；' +
         ' device.create_shopping_checklist: { title, items: string[] }（items 必填）；' +
@@ -63,7 +64,8 @@ export const callAndroidDevice = createTool({
   description:
     'Invoke a capability on the user’s Android phone: current battery/charging/device model (device.get_device_status), current city from GPS (device.get_current_city), precise coordinates, calendar, alarms, contacts, notification reply, usage stats, or accessibility automation. ' +
     'Whenever the user asks about their phone’s battery, charging state, device model, or which city they are in right now, call these device tools instead of answering from the context snapshot — the snapshot is only refreshed periodically and can be out of date. ' +
-    'Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first.',
+    'Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first. ' +
+    'When a device tool fails, read its message before retrying: a result saying the user has not granted a permission (e.g. 通讯录权限) will not change no matter how many times you call it — tell the user what to enable instead of re-issuing the call.',
   inputSchema: deviceToolSchema,
   outputSchema: z.object({
     ok: z.boolean(),
