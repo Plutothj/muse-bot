@@ -270,15 +270,29 @@ export function broadcastServerEvent(event: ServerPushEvent): number {
  * Delivers an event to the app, preferring the live socket and falling back to
  * Expo push (which may be unavailable in mainland China without FCM, hence the
  * always-on WebSocket as the primary path).
+ *
+ * The fallback carries the notification envelope as push `data` so the phone can
+ * route it to the right channel and deep link. Without that the banner opened
+ * the app at whatever screen was last active.
  */
 export async function deliverToUser(
   event: ServerPushEvent,
-  fallback: { title: string; body: string },
+  fallback: {
+    title: string;
+    body: string;
+    /** Sent as Expo push `data`; the client reads `notification` from it. */
+    data?: Record<string, unknown>;
+    identifier?: string;
+  },
 ): Promise<{ delivered: number; pushed: boolean }> {
   const delivered = broadcastServerEvent(event);
   if (delivered > 0) return { delivered, pushed: false };
   try {
-    const result = await notifyAll(fallback.title, fallback.body, { event: event.type });
+    const result = await notifyAll(fallback.title, fallback.body, {
+      event: event.type,
+      ...(fallback.identifier ? { identifier: fallback.identifier } : {}),
+      ...(fallback.data ?? {}),
+    });
     return { delivered: 0, pushed: result.sent > 0 };
   } catch (error) {
     console.warn('[deviceHub] push fallback failed', error);

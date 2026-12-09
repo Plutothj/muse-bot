@@ -30,6 +30,8 @@ const DEVICE_TOOLS = [
   'device.calendar_delete_event',
   'device.set_alarm_or_timer',
   'device.search_contact',
+  'device.send_sms',
+  'device.place_call',
   'device.reply_notification',
   'device.get_usage_summary',
   'device.android_phone_use',
@@ -37,7 +39,13 @@ const DEVICE_TOOLS = [
 ] as const;
 
 /** These must have an approved approval row before the phone will run them. */
-const APPROVAL_GATED = new Set(['device.reply_notification', 'device.calendar_delete_event']);
+const APPROVAL_GATED = new Set([
+  'device.reply_notification',
+  'device.calendar_delete_event',
+  // Reaching a third party or placing a call always needs a confirmation.
+  'device.send_sms',
+  'device.place_call',
+]);
 
 const deviceToolSchema = z.object({
   tool: z.enum(DEVICE_TOOLS).describe('Which device capability to invoke'),
@@ -47,6 +55,8 @@ const deviceToolSchema = z.object({
     .describe(
       'Tool-specific arguments。' +
         ' device.search_contact: { query }（query 只填人名，如「张三」；不要传整句话、不要带「的手机号」这类修饰，工具会返回该联系人的全部号码与邮箱）；' +
+        ' device.send_sms: { phoneNumber, body, subscriptionId? }（必须先 search_contact 拿到确定号码；body 为纯文本；工具强制要求 approvalId）；' +
+        ' device.place_call: { phoneNumber, mode: "direct_call" | "dialer_only", speakerphone? }（同样需要 approvalId；紧急号码会被原生层直接拒绝）；' +
         ' device.schedule_local_reminder: { title, body?, atIso }（atIso 为 ISO 时间，缺省则 60 秒后）；' +
         ' device.speak_briefing: { text }（会把 text 真正读出来）；' +
         ' device.create_shopping_checklist: { title, items: string[] }（items 必填）；' +
@@ -62,9 +72,10 @@ const deviceToolSchema = z.object({
 export const callAndroidDevice = createTool({
   id: 'call_android_device',
   description:
-    'Invoke a capability on the user’s Android phone: current battery/charging/device model (device.get_device_status), current city from GPS (device.get_current_city), precise coordinates, calendar, alarms, contacts, notification reply, usage stats, or accessibility automation. ' +
+    'Invoke a capability on the user’s Android phone: current battery/charging/device model (device.get_device_status), current city from GPS (device.get_current_city), precise coordinates, calendar, alarms, contacts, SMS, phone calls, notification reply, usage stats, or accessibility automation. ' +
     'Whenever the user asks about their phone’s battery, charging state, device model, or which city they are in right now, call these device tools instead of answering from the context snapshot — the snapshot is only refreshed periodically and can be out of date. ' +
-    'Sensitive tools (reply_notification, calendar_delete_event) require an approvalId created by request_user_approval first. ' +
+    'Sensitive tools (reply_notification, calendar_delete_event, send_sms, place_call) require an approvalId created by request_user_approval first. ' +
+    'For send_sms / place_call: always call search_contact first and use the exact number it returned — never guess or reconstruct a number from memory. ' +
     'When a device tool fails, read its message before retrying: a result saying the user has not granted a permission (e.g. 通讯录权限) will not change no matter how many times you call it — tell the user what to enable instead of re-issuing the call.',
   inputSchema: deviceToolSchema,
   outputSchema: z.object({
@@ -134,6 +145,28 @@ export const callAndroidDevice = createTool({
           reversible: false,
           before: { existed: true, eventId: String(args.eventId ?? '') },
         }).catch((error) => console.warn('[deviceTools] calendar delete audit failed', error));
+      }
+
+      // Outbound comms are irreversible — no undo can unsend a message or hang
+      // up a call the other person already answered. They still get an audit row
+      // so the activity console can show exactly what was sent, to whom, and
+      // under which approval.
+      if (result.ok && (input.tool === 'device.send_sms' || input.tool === 'device.place_call')) {
+        const args = input.args as Record<string, unknown>;
+        const isSms = input.tool === 'device.send_sms';
+        void recordAction({
+          actionType: isSms ? 'sms_sent' : 'call_placed',
+          summary: isSms
+            ? `发送短信至 ${String(args.phoneNumber ?? '')}：${String(args.body ?? '').slice(0, 40)}`
+            : `拨打电话 ${String(args.phoneNumber ?? '')}`,
+          reversible: false,
+          before: null,
+          after: {
+            phoneNumber: args.phoneNumber,
+            ...(isSms ? { body: args.body } : { mode: args.mode ?? 'direct_call' }),
+            approvalId: input.approvalId,
+          },
+        }).catch((error) => console.warn('[deviceTools] comms audit failed', error));
       }
 
       return {

@@ -18,6 +18,47 @@ import { routeIntent } from './intentRouter.js';
 import { clearToolResults, describeClearResult } from './toolResultClearing.js';
 import { spillToolResult } from './toolResultSpill.js';
 import { recordTrace } from './skillCrystallizer.js';
+import { deliverToUser } from '../ws/deviceHub.js';
+
+/**
+ * Pushes a notification-safe summary when a turn finishes.
+ *
+ * This is what makes "send a message, switch to another app, get a WeChat-style
+ * heads-up when the reply lands" work: the SSE stream is gone in that scenario,
+ * so the long-lived device socket is the only channel left. If the socket is
+ * down too (Doze killed it), `deliverToUser` falls back to Expo push.
+ *
+ * The preview is markdown-stripped because notification bodies render it
+ * literally — `**bold**` would show up as asterisks.
+ */
+async function notifyReplyReady(input: {
+  threadId: string;
+  messageId: string;
+  text: string;
+  failed: boolean;
+}): Promise<void> {
+  const title = input.failed ? 'Muse · 未能完成' : 'Muse';
+  const preview = notificationPreview(input.text, 80) || (input.failed ? '回复中断' : '新回复已就绪');
+
+  await deliverToUser(
+    {
+      type: 'chat_reply_ready',
+      threadId: input.threadId,
+      messageId: input.messageId,
+      previewText: preview,
+      title,
+      finishedAt: new Date().toISOString(),
+    },
+    {
+      title,
+      body: preview,
+      // The client routes push taps by `kind`; `threadId` is what reopens the
+      // right conversation instead of the last visited screen.
+      data: { kind: 'chat_reply', threadId: input.threadId, messageId: input.messageId },
+      identifier: `muse-chat-${input.threadId}`,
+    },
+  );
+}
 
 function nextEventMinutes(startAt?: string): number | string {
   if (!startAt) return '—';
@@ -195,6 +236,41 @@ class MessageAssembler {
     this.parts.push({ type: 'text', text: this.textBuffer });
     this.textBuffer = '';
   }
+
+  /** Concatenated prose, used for the notification preview and memory extraction. */
+  text(): string {
+    return this.parts
+      .filter((part) => part.type === 'text')
+      .map((part) => String(part.text ?? ''))
+      .join('');
+  }
+}
+
+/**
+ * Strips the markup that reads badly in a notification body.
+ *
+ * The model writes Markdown, and a lock-screen banner showing `**重点**` or a
+ * table pipe wall is worse than a trimmed sentence. Links keep their label,
+ * code fences and headings lose their markers.
+ */
+export function notificationPreview(text: string, limit = 120): string {
+  const plain = text
+    // Fenced code blocks become a short marker rather than 40 lines of code.
+    .replace(/```[\s\S]*?```/g, '（代码块）')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1$2')
+    .replace(/^>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '· ')
+    .replace(/\|/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+
+  const collapsed = plain.replace(/\s*\n\s*/g, ' ').trim();
+  return collapsed.length > limit ? `${collapsed.slice(0, limit)}…` : collapsed;
 }
 
 export async function chatStreamHandler(c: Context) {
@@ -293,6 +369,13 @@ export async function chatStreamHandler(c: Context) {
   const stream = createUIMessageStream({
     execute: async ({ writer }) => {
       const assembler = new MessageAssembler();
+      /**
+       * Flips false once a write throws, which happens when the client's HTTP
+       * connection is gone (app backgrounded, screen locked, network changed).
+       * Generation continues regardless — that is the whole point of decoupling
+       * the run from the request.
+       */
+      let streamOpen = true;
       writer.write({ type: 'text-start', id: textId });
       persistChunk({ type: 'text-start', id: textId });
 
@@ -404,7 +487,18 @@ export async function chatStreamHandler(c: Context) {
           }
 
           for (const part of translateChunk(chunk, textId)) {
-            writer.write(part as never);
+            // A closed HTTP stream must not abort generation: the user may have
+            // backgrounded the app, and the reply still has to reach the DB and
+            // the WebSocket. Once the first write fails we stop trying, but keep
+            // consuming the model output and persisting it.
+            if (streamOpen) {
+              try {
+                writer.write(part as never);
+              } catch (writeError) {
+                streamOpen = false;
+                console.warn('[chatStream] SSE client gone; finishing server-side', writeError);
+              }
+            }
             assembler.push(part);
 
             if (part.type === 'text-delta') {
@@ -451,13 +545,25 @@ export async function chatStreamHandler(c: Context) {
           : error instanceof Error
             ? error.message
             : 'agent failed';
-        writer.write({ type: 'error', errorText: message });
+        if (streamOpen) {
+          try {
+            writer.write({ type: 'error', errorText: message });
+          } catch {
+            streamOpen = false;
+          }
+        }
         assembler.push({ type: 'error', errorText: message });
       } finally {
         stopFlushTimer();
         flushPendingText();
 
-        writer.write({ type: 'text-end', id: textId });
+        if (streamOpen) {
+          try {
+            writer.write({ type: 'text-end', id: textId });
+          } catch {
+            streamOpen = false;
+          }
+        }
         assembler.push({ type: 'text-end' });
         assembler.flushText();
 
@@ -470,12 +576,23 @@ export async function chatStreamHandler(c: Context) {
         });
         await touchThread(threadId, 'idle');
 
-        // Memory extraction runs after the user already has the reply: it must
-        // never add latency, and a failure here must stay invisible.
         const finalText = assembler.parts
           .filter((part) => part.type === 'text')
           .map((part) => String(part.text ?? ''))
           .join('');
+
+        // Tell the phone the reply is ready so it can raise a heads-up banner
+        // when the app is in the background. Sent even when the HTTP stream was
+        // already gone — that case is precisely why the notification exists.
+        void notifyReplyReady({
+          threadId,
+          messageId: assistantMessageId,
+          text: finalText,
+          failed: Boolean(run.controller.signal.aborted),
+        });
+
+        // Memory extraction runs after the user already has the reply: it must
+        // never add latency, and a failure here must stay invisible.
         if (toolSequence.length >= 2) {
           void recordTrace({
             threadId,

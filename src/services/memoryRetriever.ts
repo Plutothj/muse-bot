@@ -67,12 +67,34 @@ function termList(text: string): string[] {
 }
 
 export type RetrievedMemory = {
-  /** Markdown block injected as `<user_memory>`. */
+  /**
+   * Markdown block injected as `<user_memory>`.
+   *
+   * This is the *combined* view, kept for the settings/memory debug endpoint.
+   * The agent itself must use the split halves below: putting `text` in the
+   * system prompt would change the cached prefix on every turn.
+   */
   text: string;
+  /**
+   * Stable half: core profile + the user's hand-written mirrors.
+   *
+   * Only changes when a fact is extracted or the user edits USER.md/SOUL.md —
+   * not per question — so it is safe inside the cached system prefix.
+   */
+  staticText: string;
+  /**
+   * Per-turn half: keyword-recalled facts and recent episodes.
+   *
+   * Must be injected as a message next to the user turn. Anything that depends
+   * on the current question belongs here, or the KV-cache dies every turn.
+   */
+  dynamicText: string;
   coreFacts: MemoryFact[];
   recalledFacts: MemoryFact[];
   recentEpisodes: Array<{ summary: string; occurredAt: string }>;
 };
+
+const EMPTY_STATIC = '暂无长期记忆摘要';
 
 export async function retrieveMemory(input: {
   query?: string;
@@ -120,41 +142,54 @@ export async function retrieveMemory(input: {
     .slice(0, 5)
     .map((entry) => entry.episode);
 
-  const lines: string[] = [];
-  if (core.length > 0) {
-    lines.push('【核心画像】');
-    for (const fact of core) {
-      lines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考，对外沟通严禁提及]' : ''}`);
-    }
-  }
-  if (recalledFacts.length > 0) {
-    lines.push('【相关记忆】');
-    for (const fact of recalledFacts) {
-      lines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考]' : ''}`);
-    }
-  }
-  if (episodesScored.length > 0) {
-    lines.push('【近期情景】');
-    for (const episode of episodesScored) {
-      const day = episode.occurredAt.slice(0, 10);
-      lines.push(`- ${day} ${episode.summary}`);
+  // --- Static half: changes only when memory changes, not when the user asks. ---
+  const staticLines: string[] = [];
+  // `usableCore`, not `core`: blank rows are cleared slots, and rendering them
+  // here reintroduced the empty "confirmed" facts that the filter above exists
+  // to remove.
+  if (usableCore.length > 0) {
+    staticLines.push('【核心画像】');
+    for (const fact of usableCore) {
+      staticLines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考，对外沟通严禁提及]' : ''}`);
     }
   }
   if (mirrors.length > 0) {
     // Placed last and labelled as authoritative: when the user edits these,
     // their wording wins over anything the extractor inferred above.
-    lines.push('【用户手写的记忆（最高可信度，与上面冲突时以此为准）】');
+    staticLines.push('【用户手写的记忆（最高可信度，与上面冲突时以此为准）】');
     let budget = MIRROR_BUDGET_CHARS;
     for (const file of mirrors) {
       if (budget <= 0) break;
       const body = file.content.trim().slice(0, budget);
       budget -= body.length;
-      lines.push(`--- ${file.name} ---`, body);
+      staticLines.push(`--- ${file.name} ---`, body);
     }
   }
 
+  // --- Dynamic half: recalled by this turn's words, so it must not sit in the
+  // cached prefix. ---
+  const dynamicLines: string[] = [];
+  if (recalledFacts.length > 0) {
+    dynamicLines.push('【相关记忆】');
+    for (const fact of recalledFacts) {
+      dynamicLines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考]' : ''}`);
+    }
+  }
+  if (episodesScored.length > 0) {
+    dynamicLines.push('【近期情景】');
+    for (const episode of episodesScored) {
+      const day = episode.occurredAt.slice(0, 10);
+      dynamicLines.push(`- ${day} ${episode.summary}`);
+    }
+  }
+
+  const staticText = staticLines.join('\n');
+  const dynamicText = dynamicLines.join('\n');
+
   return {
-    text: lines.join('\n') || '暂无长期记忆摘要',
+    text: [staticText, dynamicText].filter(Boolean).join('\n') || EMPTY_STATIC,
+    staticText: staticText || EMPTY_STATIC,
+    dynamicText,
     coreFacts: usableCore,
     recalledFacts,
     recentEpisodes: episodesScored.map((episode) => ({

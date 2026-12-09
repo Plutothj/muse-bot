@@ -6,7 +6,11 @@ export type AuditActionType =
   | 'goal_step'
   | 'feed_write'
   | 'external_send'
-  | 'payment';
+  | 'payment'
+  // Outbound comms. Logged for traceability, never reversible: once a message
+  // is delivered or a call connects there is nothing to undo.
+  | 'sms_sent'
+  | 'call_placed';
 
 export type AuditLogEntry = {
   id: string;

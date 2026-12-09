@@ -28,6 +28,9 @@ const REVERSIBLE: Record<AuditActionType, boolean> = {
   feed_write: true,
   external_send: false,
   payment: false,
+  // Reaching another person cannot be taken back.
+  sms_sent: false,
+  call_placed: false,
 };
 
 export async function recordAction(input: {

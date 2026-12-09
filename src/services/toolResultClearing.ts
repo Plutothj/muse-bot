@@ -32,7 +32,47 @@ export type ClearResult<T extends ClearableMessage> = {
 
 function isToolResultPart(part: Record<string, unknown>): boolean {
   const type = String(part.type ?? '');
-  return type === 'tool-result' || type === 'tool_result';
+  // Two shapes exist in this codebase:
+  //  - AI SDK UIMessage style: `{ type: 'tool-result', ... }`
+  //  - Mastra's own persistence style: `{ type: 'tool-invocation', toolInvocation: { state: 'result', … } }`
+  // Only matching the first was why clearing never actually cleared anything
+  // when run over real stored history.
+  if (type === 'tool-result' || type === 'tool_result') return true;
+  if (type === 'tool-invocation' || type === 'tool-invocation-part') {
+    const invocation = part.toolInvocation as { state?: string } | undefined;
+    return invocation?.state === 'result' || invocation?.state === 'output-error';
+  }
+  return false;
+}
+
+/**
+ * Reads/writes whichever payload fields this shape uses.
+ *
+ * A `tool-invocation` nests its payload inside `toolInvocation`, so a naive
+ * top-level read returns undefined and the part looks empty.
+ */
+function readPayload(part: Record<string, unknown>): unknown {
+  const invocation = part.toolInvocation as Record<string, unknown> | undefined;
+  if (invocation) return invocation.result ?? invocation.output;
+  return part.output ?? part.result;
+}
+
+function writePayload(part: Record<string, unknown>, value: string, extra: Record<string, unknown>) {
+  const invocation = part.toolInvocation as Record<string, unknown> | undefined;
+  if (invocation) {
+    return { ...part, toolInvocation: { ...invocation, result: value, ...extra } };
+  }
+  return { ...part, output: value, result: value, ...extra };
+}
+
+function toolNameOf(part: Record<string, unknown>): string {
+  const invocation = part.toolInvocation as Record<string, unknown> | undefined;
+  return String(invocation?.toolName ?? part.toolName ?? part.name ?? 'tool');
+}
+
+function toolCallIdOf(part: Record<string, unknown>): string {
+  const invocation = part.toolInvocation as Record<string, unknown> | undefined;
+  return String(invocation?.toolCallId ?? part.toolCallId ?? '');
 }
 
 function placeholder(toolName: string): string {
@@ -77,17 +117,18 @@ export function clearToolResults<T extends ClearableMessage>(
       const part = raw as Record<string, unknown>;
       if (!isToolResultPart(part)) return raw;
 
-      const toolName = String(part.toolName ?? part.name ?? 'tool');
-      const toolCallId = String(part.toolCallId ?? '');
+      const toolName = toolNameOf(part);
+      const toolCallId = toolCallIdOf(part);
 
       // Old rounds: keep the call record, drop the payload entirely.
       if (index < recentBoundary) {
         cleared += 1;
-        return { ...part, output: placeholder(toolName), result: placeholder(toolName), cleared: true };
+        const note = placeholder(toolName);
+        return writePayload(part, note, { cleared: true });
       }
 
       // Recent rounds: keep the payload but cap its size.
-      const output = part.output ?? part.result;
+      const output = readPayload(part);
       const body =
         typeof output === 'string' ? output : output === undefined ? '' : JSON.stringify(output);
       if (body.length <= charCap) return raw;
@@ -99,8 +140,10 @@ export function clearToolResults<T extends ClearableMessage>(
 
       const head = body.slice(0, charCap);
       const notice = `\n…[结果过长已截断 ${body.length - charCap} 字符，完整内容已落盘，可用文件工具重新读取]`;
-      const replacement = `${head}${notice}`;
-      return { ...part, output: replacement, result: replacement, truncated: true, fullLength: body.length };
+      return writePayload(part, `${head}${notice}`, {
+        truncated: true,
+        fullLength: body.length,
+      });
     });
 
     return { ...message, content };

@@ -1,9 +1,12 @@
 import { Agent } from '@mastra/core/agent';
 
 import { defaultModel, fastModel } from '../config.js';
+import { personalKnowledge, PERSONAL_SCOPE } from '../knowledge.js';
 import { getAioSandboxTools } from '../mcp/aio-sandbox.js';
+import { webSearchTool } from '../tools/deepseek-search.js';
 import { deviceTools } from '../tools/deviceTools.js';
-import { publishArtifact } from '../tools/uiTools.js';
+import { locationTools } from '../tools/locationTools.js';
+import { publishArtifact, requestUserApproval } from '../tools/uiTools.js';
 
 /**
  * Specialist sub-agents used by `dispatch_parallel_plan`.
@@ -11,6 +14,11 @@ import { publishArtifact } from '../tools/uiTools.js';
  * The supervisor stays small (intent → plan → report) while these agents carry
  * the heavy, tool-chatty work in parallel. Each has a narrow tool set so it
  * cannot wander outside its lane.
+ *
+ * The tool sets are deliberately *closed*: a sub-agent whose prompt tells it to
+ * call a tool it does not have is worse than no sub-agent at all — the model
+ * burns its step budget asking for something that can never resolve. Every
+ * instruction below names a tool that is actually mounted here.
  */
 
 const sandboxTools = await getAioSandboxTools();
@@ -20,13 +28,18 @@ export const researchSubAgent = new Agent({
   name: 'Research Sub Agent',
   description: '网页检索、比价、行程与资料汇总',
   instructions: `你是 Muse 的研究子智能体。
-职责：用云端浏览器与知识库完成资料检索、比价、行程核对与事实汇总。
+职责：用网页搜索、本地生活数据与云端浏览器完成资料检索、比价、行程核对与事实汇总。
 要求：
+- 优先用 web_search 与 location tools 做轻量检索；只有需要登录、点击或动态渲染的页面才启动云端浏览器。
 - 只做只读研究，绝不发送消息、下单或修改用户数据。
 - 结论先行，给出 3-6 条要点，并标注关键来源。
 - 与任务无关的隐私数据不要采集。`,
   model: defaultModel,
-  tools: sandboxTools,
+  tools: {
+    ...sandboxTools,
+    web_search: webSearchTool,
+    ...locationTools,
+  },
 });
 
 export const builderSubAgent = new Agent({
@@ -49,26 +62,33 @@ export const financeSubAgent = new Agent({
   description: '账单审计、订阅梳理、开支分类',
   instructions: `你是 Muse 的财务子智能体。
 职责：整理账单与订阅、做开支分类、发现重复扣费。
+可用能力：
+- 用户上传的账单/对账单在个人知识库中，用 knowledge_search 检索、knowledge_read 读取全文。
+- 需要生成开支表或预算看板时调用 publish_artifact 交付。
 要求：
 - 只用低成本快速模型完成分类与摘要，不做投资建议。
 - 金额必须带币种；不确定的数据标注“待核实”，不要编造。
 - 涉及对外付款一律拒绝，并提示需要人工审批。`,
   model: fastModel,
-  tools: {},
+  tools: { publish_artifact: publishArtifact },
+  knowledge: personalKnowledge,
+  scopes: [PERSONAL_SCOPE],
 });
 
 export const androidSubAgent = new Agent({
   id: 'android-sub-agent',
   name: 'Android Sub Agent',
-  description: '手机日历、通知回复、无障碍跨 App 操作',
+  description: '手机日历、通知回复、短信/拨号、无障碍跨 App 操作',
   instructions: `你是 Muse 的端侧操作子智能体。
-职责：通过 call_android_device 完成日历读写、闹钟、联系人检索、通知回复与无障碍自动化。
+职责：通过 call_android_device 完成日历读写、闹钟、联系人检索、短信、拨号、通知回复与无障碍自动化。
 铁律：
-- 回复通知、删除日程必须先走 request_user_approval，拿到 approvalId 后再调用。
+- 回复通知、删除日程、发短信、拨号之前，必须先调用 request_user_approval 拿到 approved 结果，再把返回的 approvalId 传给 call_android_device。
+- 发短信 / 拨号前必须先 device.search_contact，只能使用它返回的号码；对方有多个号码或重名时先停下问用户。
 - 无障碍操作要一步步执行并确认界面变化，不要连续盲点。
-- 遇到支付、密码、验证码界面立刻停下并请用户接管。`,
+- 遇到支付、密码、验证码界面立刻停下并请用户接管。
+- 紧急号码被拒绝是预期行为，请用户手动操作，不要重试。`,
   model: fastModel,
-  tools: deviceTools,
+  tools: { ...deviceTools, request_user_approval: requestUserApproval },
 });
 
 export const subAgents = {

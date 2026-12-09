@@ -212,8 +212,14 @@ export async function buildProfileSummary(turnText?: string): Promise<ProfileSum
  *
  * Deliberately framed as an opportunity, not a task list: the model is told that
  * guessing or interrogating is worse than a gap.
+ *
+ * Split in two halves for prompt-cache reasons. `buildProfileStaticPrompt`
+ * contains only things that stay byte-identical between turns (known fields,
+ * completeness, the general rules). The "ask about X this turn" line depends on
+ * the user's current message, so it becomes a hint that rides next to the user
+ * turn instead of mutating the cached prefix.
  */
-export function buildProfilePrompt(summary: ProfileSummary): string {
+export function buildProfileStaticPrompt(summary: ProfileSummary): string {
   if (summary.settled) {
     return [
       '## User Profile',
@@ -223,8 +229,6 @@ export function buildProfilePrompt(summary: ProfileSummary): string {
       '资料已足够。不必再主动询问个人信息；如果用户之后自然提到，再顺手记住即可。',
     ].join('\n');
   }
-
-  const next = summary.askable[0];
 
   return [
     '## User Profile',
@@ -236,12 +240,29 @@ export function buildProfilePrompt(summary: ProfileSummary): string {
     '仍未知的：' + (summary.missing.map((item) => item.label).join('、') || '无'),
     '',
     '**收集规则（必须遵守）**：',
-    next
-      ? `- 本轮如果气氛合适，最多问一个问题：「${next.ask}」——它影响：${next.why}。`
-      : '- 本轮没有适合问的项目，不要强行提问。',
     '- 用户回避、说不方便、或直接聊别的，就跳过，不要追问，也不要换个问法再试。',
     '- 绝不连续两轮都问个人信息；也绝不要列出多个问题让别人填空。',
     '- 不要凭空猜测性别、年龄、身高体重；不确定就当未知。',
     '- 用户自己说到的信息（"我 175"、"我一般 7 点起"）直接视为已知并及时记录。',
   ].join('\n');
+}
+
+/**
+ * The turn-specific "you may ask one question" nudge, or undefined.
+ *
+ * Injected beside the user turn: `askable[0]` changes when the topic changes
+ * (height/weight only become askable during a fitness or food conversation), so
+ * it can never live in the cached system prefix.
+ */
+export function buildProfileAskHint(summary: ProfileSummary): string | undefined {
+  if (summary.settled) return undefined;
+  const next = summary.askable[0];
+  if (!next) return undefined;
+  return `本轮如果气氛合适，最多问一个问题：「${next.ask}」——它影响：${next.why}。不合适就什么都不问。`;
+}
+
+/** Combined rendering, kept for callers that want one blob (debug screens). */
+export function buildProfilePrompt(summary: ProfileSummary): string {
+  const hint = buildProfileAskHint(summary);
+  return [buildProfileStaticPrompt(summary), hint ? `\n${hint}` : ''].join('');
 }

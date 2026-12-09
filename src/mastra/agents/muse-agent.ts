@@ -7,7 +7,7 @@ import { getAioSandboxTools } from '../mcp/aio-sandbox.js';
 import { buildStaticSystemPrompt, type MusePromptContext } from '../prompts/systemPrompt.js';
 import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
-import { buildProfilePrompt, buildProfileSummary } from '../../services/userProfile.js';
+import { buildProfileStaticPrompt, buildProfileSummary } from '../../services/userProfile.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { webSearchTool } from '../tools/deepseek-search.js';
 import { locationTools } from '../tools/locationTools.js';
@@ -68,13 +68,15 @@ export const museAgent = new Agent({
     const live = ctx?.get?.('museContext') as Partial<MusePromptContext> | undefined;
     const query = ctx?.get?.('memoryQuery') as string | undefined;
 
-    // L2 core profile + relevance recall replaces the static placeholder. It is
-    // awaited here (not per-turn in the route) so sub-agents and workflows get
-    // the same memory without duplicating the assembly logic.
+    // Only the *stable* half of memory enters the system prompt. Recalled facts
+    // and recent episodes depend on the current question, so putting them here
+    // would change the prefix every turn and silently kill prompt caching — the
+    // cache metrics were flat because of exactly this. The dynamic block is
+    // built by chatStream and injected next to the user turn instead.
     let memorySummary: string | undefined;
     try {
       const recalled = await retrieveMemory({ query });
-      memorySummary = recalled.text;
+      memorySummary = recalled.staticText;
     } catch (error) {
       console.warn('[museAgent] memory recall failed', error);
     }
@@ -83,13 +85,14 @@ export const museAgent = new Agent({
     // believe the user had no commitments and skip progress nudges entirely.
     const activeGoals = await activeGoalsSummary();
 
-    // Profile gaps drive gentle, one-at-a-time questions. Passing the turn text
-    // lets contextual fields (height/weight) stay silent unless the user is
-    // already talking about fitness or food.
+    // The filled profile is stable, so it belongs in the prefix. The
+    // "may ask one question this turn" nudge is not: `askable[0]` changes with
+    // the topic, and a line that flips between turns is enough to invalidate
+    // the whole cached prefix. It is rendered into the dynamic block instead.
     let userProfile: string | undefined;
     try {
       const profile = await buildProfileSummary(query);
-      userProfile = buildProfilePrompt(profile);
+      userProfile = buildProfileStaticPrompt(profile);
     } catch (error) {
       console.warn('[museAgent] profile summary failed', error);
     }
