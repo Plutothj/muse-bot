@@ -20,6 +20,7 @@ import tools from './routes/tools.js'
 import runtime from './routes/runtime.js'
 import files from './routes/files.js'
 import models from './routes/models.js'
+import updates from './routes/updates.js'
 import { createDeviceUpgrade } from './ws/routes.js'
 import { listConnectedDevices, primaryDeviceId } from './ws/deviceHub.js'
 import { startScheduler } from './services/cronScheduler.js'
@@ -193,6 +194,8 @@ app.route('/v1', tools)
 // Run control, usage budget and the audit/undo console share one router.
 app.route('/v1', runtime)
 app.route('/v1', models)
+// Self-hosted Expo Updates: public by design (the phone checks it before auth).
+app.route('/updates', updates)
 
 // Opt-in diagnostics for end-to-end tests (never exposed in production).
 if (process.env.MUSE_TEST_ENDPOINTS === '1') {

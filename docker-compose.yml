@@ -47,6 +47,9 @@ services:
       KNOWLEDGE_DB_URL: file:/app/data/knowledge.db
       KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-tencent-tokenhub/kinfra-text-embedding-4b}
       MASTRA_DUCKDB_PATH: /app/data/mastra.duckdb
+      # Self-hosted Expo Updates: publish-update.mjs rsyncs into ./updates on
+      # the host, which is mounted read-only into the container below.
+      MUSE_UPDATES_DIR: /app/updates
     depends_on:
       sandbox:
         condition: service_healthy
@@ -54,6 +57,7 @@ services:
         condition: service_healthy
     volumes:
       - app_data:/app/data
+      - ./updates:/app/updates:ro
     # Bound to loopback only: with the bundled Caddy this is unnecessary, but in
     # nginx mode the host proxy reaches the app here. Never expose it publicly.
     ports:
