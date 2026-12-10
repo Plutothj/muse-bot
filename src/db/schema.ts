@@ -69,6 +69,7 @@ export const userSettings = sqliteTable('user_settings', {
     .$type<Record<string, { read: boolean; write: boolean }>>()
     .default({}),
   shadowMode: integer('shadow_mode', { mode: 'boolean' }).notNull().default(false),
+  dailyBudgetCny: real('daily_budget_cny'),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -207,7 +208,27 @@ export const userWorkflows = sqliteTable('user_workflows', {
   definition: text('definition_json', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(false),
   consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  timezone: text('timezone'),
+  nextRunAt: text('next_run_at'),
   createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const schedulerJobs = sqliteTable('scheduler_jobs', {
+  id: text('id').primaryKey(),
+  kind: text('kind').notNull(),
+  name: text('name').notNull(),
+  cronExpr: text('cron_expr').notNull(),
+  timezone: text('timezone').notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  nextRunAt: text('next_run_at'),
+  lastRunAt: text('last_run_at'),
+  lastStatus: text('last_status'),
+  lastError: text('last_error'),
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  retryAt: text('retry_at'),
+  leaseOwner: text('lease_owner'),
+  leaseUntil: integer('lease_until'),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -481,6 +502,7 @@ export const schema = {
   memoryFiles,
   userWorkflows,
   workflowRuns,
+  schedulerJobs,
   executionTraces,
   userSkills,
   actionAuditLog,

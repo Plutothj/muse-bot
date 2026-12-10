@@ -19,6 +19,8 @@ function toWorkflow(row: typeof userWorkflows.$inferSelect): WorkflowRecord {
     trigger: definition.trigger ?? { type: 'manual', humanLabel: '手动触发' },
     steps: definition.steps ?? [],
     outputSurface: definition.outputSurface ?? 'feed',
+    nextRunAt: row.nextRunAt ?? undefined,
+    timezone: row.timezone ?? undefined,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

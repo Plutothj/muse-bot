@@ -15,6 +15,7 @@ import {
 } from '../storage/memory.js';
 import type { MemoryFactCategory } from '../types/memory.js';
 import { applyUserEdit, extractMemory, forgetFactById } from '../services/memoryExtractor.js';
+import { removePlaceLinkedToFact, syncMemoryFactToPlace } from '../storage/places.js';
 import { formatFactContent, humanizeFactKey } from '../services/memoryFiles.js';
 import { containsSecret } from '../services/memorySafety.js';
 import { parseMemoryArchive } from '../services/memoryImport.js';
@@ -102,6 +103,7 @@ memory.patch('/facts/:id', async (c) => {
   if (body.content !== undefined) {
     const label = humanizeFactKey(updated.factKey, updated.category);
     await syncWorkingMemoryField(updated.factKey, formatFactContent(body.content, label));
+    void syncMemoryFactToPlace(updated.factKey, body.content).catch(() => undefined);
   }
   void rebuildMemoryMirrors().catch(() => undefined);
   return c.json(presentFact(updated));
@@ -293,6 +295,7 @@ memory.delete('/profile/:key', async (c) => {
   if (!field) return c.json({ error: 'unknown profile field' }, 400);
 
   await forgetProfileField(key);
+  void removePlaceLinkedToFact(key).catch(() => undefined);
   void rebuildMemoryMirrors().catch(() => undefined);
   return c.body(null, 204);
 });

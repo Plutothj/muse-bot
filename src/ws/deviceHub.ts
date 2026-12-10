@@ -246,7 +246,8 @@ export async function invokeDeviceTool(
 
   const run = () => {
     const callId = call.callId ?? `call-${randomUUID()}`;
-    const timeoutMs = call.timeoutMs ?? DEVICE_TIMEOUT_MS;
+    const timeoutMs =
+      call.timeoutMs ?? (SCREEN_TOOLS.has(call.tool) ? Math.max(DEVICE_TIMEOUT_MS, 60_000) : DEVICE_TIMEOUT_MS);
     const request: DeviceToolCallRequest = {
       callId,
       tool: call.tool,

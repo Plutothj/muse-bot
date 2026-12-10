@@ -9,7 +9,9 @@ import {
   objectStorageEnabled,
   putObject,
 } from '../storage/object-store.js'
+import { upsertArtifact } from '../storage/spaces.js'
 import { ingestUploadedText } from '../mastra/knowledge.js'
+import type { ArtifactRecord, ArtifactType } from '../types/spaces.js'
 
 /**
  * File serving and uploads.
@@ -67,6 +69,32 @@ function safeName(name: string): string {
   return posix.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.bin'
 }
 
+function inferMimeType(filename: string, rawType?: string | null): string {
+  const clean = (rawType ?? '').split(';')[0].trim().toLowerCase()
+  if (clean && clean !== 'application/octet-stream') return clean
+  const ext = filename.split('.').pop()?.toLowerCase() ?? ''
+  return INLINE_TYPES[ext] ?? (clean || 'application/octet-stream')
+}
+
+function inferArtifactType(extension: string, contentType: string): ArtifactType {
+  if (extension === 'pdf' || contentType === 'application/pdf') return 'pdf'
+  if (['csv', 'xls', 'xlsx'].includes(extension)) return 'spreadsheet'
+  if (
+    contentType.startsWith('image/') ||
+    contentType.startsWith('audio/') ||
+    contentType.startsWith('video/')
+  ) {
+    return 'media'
+  }
+  return 'document'
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${bytes} B`
+}
+
 async function writeMeta(fileId: string, meta: FileMeta): Promise<void> {
   await putObject(
     `uploads/${fileId}/meta.json`,
@@ -79,6 +107,47 @@ async function readMeta(fileId: string): Promise<FileMeta | null> {
   const bytes = await getObjectBytes(`uploads/${fileId}/meta.json`)
   if (!bytes) return null
   return JSON.parse(new TextDecoder().decode(bytes)) as FileMeta
+}
+
+/**
+ * Direct server-side read for `/uploads/:fileId` so internal callers (e.g.
+ * multimodal chat) never self-fetch over public Nginx/HTTPS URLs.
+ */
+export async function readUploadBytes(
+  fileId: string,
+): Promise<{ bytes: Uint8Array; contentType: string; name: string } | null> {
+  if (!objectStorageEnabled) return null
+  const meta = await readMeta(fileId)
+  if (!meta || meta.versions.length === 0) return null
+  const latest = meta.versions[meta.versions.length - 1]
+  const bytes = await getObjectBytes(latest.key)
+  if (!bytes) return null
+  return {
+    bytes,
+    contentType: inferMimeType(meta.name, latest.contentType),
+    name: meta.name,
+  }
+}
+
+/** Direct server-side read for `/files/*` out of the AIO sandbox workspace. */
+export async function readSandboxFileBytes(
+  relative: string,
+): Promise<{ bytes: Uint8Array; contentType: string; name: string } | null> {
+  const filePath = posix.normalize(posix.join(workspaceRoot, decodeURIComponent(relative)))
+  if (!filePath.startsWith(`${workspaceRoot}/`)) return null
+  const url = new URL('/v1/file/download', sandboxBase)
+  url.searchParams.set('path', filePath)
+  const upstream = await fetch(url, {
+    headers: sandboxKey ? { 'X-AIO-API-Key': sandboxKey } : {},
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!upstream.ok) return null
+  const name = posix.basename(filePath)
+  return {
+    bytes: new Uint8Array(await upstream.arrayBuffer()),
+    contentType: inferMimeType(name, upstream.headers.get('content-type')),
+    name,
+  }
 }
 
 /**
@@ -143,9 +212,11 @@ files.post('/uploads', async (c) => {
   if (!(file instanceof File)) return c.json({ error: 'file field is required' }, 400)
   if (file.size > maxUploadBytes) return c.json({ error: 'file too large' }, 413)
 
-  const name = safeName(file.name || 'upload.bin')
+  const rawDisplayName = String(form.get('name') || file.name || 'upload.bin').trim() || 'upload.bin'
+  const displayName = posix.basename(rawDisplayName)
+  const name = safeName(displayName)
   const fileId = randomUUID()
-  const contentType = file.type || 'application/octet-stream'
+  const contentType = inferMimeType(displayName, file.type)
   const bytes = new Uint8Array(await file.arrayBuffer())
   const key = `uploads/${fileId}/v1`
 
@@ -153,7 +224,7 @@ files.post('/uploads', async (c) => {
   if (objectStorageEnabled) {
     await putObject(key, bytes, contentType)
     await writeMeta(fileId, {
-      name,
+      name: displayName,
       versions: [
         {
           version: 1,
@@ -176,12 +247,14 @@ files.post('/uploads', async (c) => {
 
   // Text files are also indexed so the agent can answer from their contents
   // without a separate "read this file" turn.
-  const extension = name.split('.').pop()?.toLowerCase() ?? ''
+  const extension = displayName.split('.').pop()?.toLowerCase() ?? ''
   const isText =
     contentType.startsWith('text/') || ['md', 'markdown', 'txt', 'csv', 'json'].includes(extension)
+  let indexed = false
   if (isText) {
     try {
-      await ingestUploadedText(fileId, name, new TextDecoder().decode(bytes))
+      await ingestUploadedText(fileId, displayName, new TextDecoder().decode(bytes))
+      indexed = true
     } catch (error) {
       console.warn('[upload] knowledge ingest failed', error)
     }
@@ -190,7 +263,23 @@ files.post('/uploads', async (c) => {
   // Always hand back the API path: /uploads/:id proxies the object, so the
   // device never needs network access to MinIO itself.
   const url = objectStorageEnabled ? `/uploads/${fileId}` : `/files/uploads/${fileId}/v1/${name}`
-  return c.json({ fileId, name, version: 1, url, sandboxPath, storage })
+
+  const addToLibraryRaw = String(form.get('addToLibrary') ?? '').toLowerCase()
+  let artifact: ArtifactRecord | undefined
+  if (addToLibraryRaw === '1' || addToLibraryRaw === 'true') {
+    const sizeLabel = formatByteSize(bytes.byteLength)
+    artifact = await upsertArtifact({
+      id: `doc-${fileId}`,
+      title: displayName,
+      type: inferArtifactType(extension, contentType),
+      summary: indexed
+        ? `已上传文档 · ${sizeLabel} · 已建立个人知识索引`
+        : `已上传文件 · ${sizeLabel}`,
+      fileUrl: url,
+    })
+  }
+
+  return c.json({ fileId, name: displayName, version: 1, url, sandboxPath, storage, indexed, artifact })
 })
 
 files.get('/uploads/:fileId', async (c) => {

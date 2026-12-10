@@ -37,6 +37,98 @@ export const PLACE_KEYS = {
   gym: 'place:gym',
 } as const;
 
+export const DEFAULT_PLACE_RADIUS: Record<string, number> = {
+  home: 200,
+  office: 250,
+  gym: 200,
+  default: 200,
+};
+
+export function defaultRadiusForPlace(key: string): number {
+  const normalized = key.replace(/^place:/, '');
+  return DEFAULT_PLACE_RADIUS[normalized] ?? DEFAULT_PLACE_RADIUS.default;
+}
+
+const FACT_TO_PLACE_META: Record<string, { key: string; label: string }> = {
+  home_address: { key: 'place:home', label: '家' },
+  home_location: { key: 'place:home', label: '家' },
+  home: { key: 'place:home', label: '家' },
+  work_location: { key: 'place:office', label: '公司' },
+  office_location: { key: 'place:office', label: '公司' },
+  company_address: { key: 'place:office', label: '公司' },
+  office: { key: 'place:office', label: '公司' },
+  gym_location: { key: 'place:gym', label: '健身房' },
+  gym: { key: 'place:gym', label: '健身房' },
+};
+
+export function mapFactKeyToPlaceMeta(factKey: string): { key: string; label: string } | null {
+  const normalized = factKey.trim().toLowerCase();
+  if (FACT_TO_PLACE_META[normalized]) return FACT_TO_PLACE_META[normalized];
+  if (normalized.startsWith(PREFIX)) {
+    const bare = normalized.slice(PREFIX.length);
+    return {
+      key: normalized,
+      label: bare === 'home' ? '家' : bare === 'office' ? '公司' : bare === 'gym' ? '健身房' : bare,
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves a learned memory address ("work_location", "home_address", etc.) via Amap
+ * into the unified `place:*` coordinate table and notifies connected clients so
+ * default-radius geofences refresh automatically without manual UI setup.
+ */
+export async function syncMemoryFactToPlace(factKey: string, content: string): Promise<boolean> {
+  const meta = mapFactKeyToPlaceMeta(factKey);
+  const address = content.trim();
+  if (!meta || !address) return false;
+  if (factKey.trim().toLowerCase().startsWith(PREFIX)) return false;
+
+  const { amapEnabled, geocodeAddress, suggestPlaces } = await import('../services/amap.js');
+  if (!amapEnabled) return false;
+
+  const { pushToClients } = await import('../services/serverPush.js');
+  const geocoded = await geocodeAddress(address).catch(() => null);
+  let resolved: { lat: number; lng: number; address: string } | null = geocoded
+    ? { lat: geocoded.lat, lng: geocoded.lng, address: geocoded.address }
+    : null;
+  if (!resolved) {
+    const hits = await suggestPlaces({ query: address, limit: 1 }).catch(() => []);
+    if (hits[0]) {
+      resolved = {
+        lat: hits[0].lat,
+        lng: hits[0].lng,
+        address: hits[0].address || hits[0].name,
+      };
+    }
+  }
+  if (!resolved) return false;
+
+  await savePlace({
+    key: meta.key,
+    label: meta.label,
+    lat: resolved.lat,
+    lng: resolved.lng,
+    address: resolved.address || address,
+    source: 'geocoded',
+  });
+  pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
+  return true;
+}
+
+/** Soft-deletes any derived place when the user deletes the underlying memory fact. */
+export async function removePlaceLinkedToFact(factKey: string): Promise<boolean> {
+  const meta = mapFactKeyToPlaceMeta(factKey);
+  if (!meta) return false;
+  const removed = await deletePlace(meta.key);
+  if (removed) {
+    const { pushToClients } = await import('../services/serverPush.js');
+    pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
+  }
+  return removed;
+}
+
 function factKeyFor(key: string): string {
   return key.startsWith(PREFIX) ? key : `${PREFIX}${key}`;
 }

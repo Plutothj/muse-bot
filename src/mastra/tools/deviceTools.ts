@@ -30,6 +30,7 @@ const DEVICE_TOOLS = [
   'device.calendar_upsert_event',
   'device.calendar_delete_event',
   'device.set_alarm_or_timer',
+  'device.get_alarms',
   'device.search_contact',
   'device.send_sms',
   'device.place_call',
@@ -38,6 +39,7 @@ const DEVICE_TOOLS = [
   'device.read_call_log',
   'device.list_installed_apps',
   'device.read_recent_screenshot',
+  'device.read_ui_tree',
   'device.android_phone_use',
   'device.android_permission_status',
 ] as const;
@@ -102,6 +104,8 @@ const deviceToolSchema = z.object({
         ' device.send_sms: { phoneNumber, body, subscriptionId? }（必须先 search_contact 拿到确定号码；body 为纯文本；工具强制要求 approvalId）；' +
         ' device.place_call: { phoneNumber, mode: "direct_call" | "dialer_only", speakerphone? }（同样需要 approvalId；紧急号码会被原生层直接拒绝）；' +
         ' device.schedule_local_reminder: { title, body?, atIso }（atIso 为 ISO 时间，缺省则 60 秒后）；' +
+        ' device.set_alarm_or_timer: { mode?: "alarm" | "timer", hour?: 0-23, minute?: 0-59, durationSec?: number, label?: string, skipUi?: boolean }（设置系统闹钟或倒计时）；' +
+        ' device.get_alarms: {}（查询下一次触发的系统闹钟及 Muse 最近设置的闹钟记录）；' +
         ' device.speak_briefing: { text }（会把 text 真正读出来）；' +
         ' device.create_shopping_checklist: { title, items: string[] }（items 必填）；' +
         ' device.toggle_checklist_item: { checklistId, itemId }；' +
@@ -109,6 +113,8 @@ const deviceToolSchema = z.object({
         ' device.read_call_log: { limit?, type?: "missed" | "all" }（未接来电默认 type=missed；只读，不需要 approvalId）；' +
         ' device.list_installed_apps: { query? }（返回可启动应用的名称与包名，用于精准打开目标 App）；' +
         ' device.read_recent_screenshot: {}（读取最新一张截图并在本机 OCR，返回识别文字，不生成 approvalId）；' +
+        ' device.read_ui_tree: {}（读取手机当前前台界面的压缩控件树，返回 nodeId/text/bounds/clickable/editable，操作屏幕前先调用）；' +
+        ' device.android_phone_use: { actions: [{ action: "open_app"|"click_node"|"tap"|"type_text"|"global"|"swipe"|"wait"|"request_human_takeover"|"done", packageName?, nodeId?, x?, y?, text?, key?: "BACK"|"HOME"|"RECENTS", startX?, startY?, endX?, endY?, durationMs? }] }（先 read_ui_tree 再逐小步执行，执行后会返回最新屏幕节点）；' +
         ' device.location_diagnostics: {}（定位失败时先调用：返回权限、总开关、GPS/网络可用性、最后缓存年龄与本次读取结果）',
     ),
   approvalId: z

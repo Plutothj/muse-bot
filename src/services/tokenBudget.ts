@@ -1,7 +1,7 @@
 import { eq, sql } from 'drizzle-orm';
 
 import { db } from '../db/index.js';
-import { dailyTokenUsage } from '../db/schema.js';
+import { dailyTokenUsage, userSettings } from '../db/schema.js';
 
 /**
  * Daily spend ledger.
@@ -109,25 +109,69 @@ export async function recordProactiveUsage(usage: {
   return { snapshot, costCny };
 }
 
+const DEFAULT_QUIET_HOURS = { enabled: true, start: '23:00', end: '07:30' };
+
+export async function readDailyBudgetCny(userId = 'owner'): Promise<number> {
+  try {
+    const rows = await db
+      .select({ dailyBudgetCny: userSettings.dailyBudgetCny })
+      .from(userSettings)
+      .where(eq(userSettings.userId, userId));
+    const configured = rows[0]?.dailyBudgetCny;
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0.1) {
+      return Number(configured.toFixed(2));
+    }
+  } catch {
+    // Table may not exist in isolated unit tests; fall back to env default.
+  }
+  return DAILY_BUDGET_CNY;
+}
+
+export async function writeDailyBudgetCny(
+  amountCny: number,
+  userId = 'owner',
+): Promise<UsageSnapshot> {
+  if (!Number.isFinite(amountCny) || amountCny < 0.1 || amountCny > 100_000) {
+    throw new Error('每日推理预算需在 ¥0.1 ~ ¥100,000 之间');
+  }
+  const normalized = Number(amountCny.toFixed(2));
+  const updatedAt = new Date().toISOString();
+  await db
+    .insert(userSettings)
+    .values({
+      userId,
+      proactivity: 'balanced',
+      quietHours: DEFAULT_QUIET_HOURS,
+      dailyBudgetCny: normalized,
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: userSettings.userId,
+      set: { dailyBudgetCny: normalized, updatedAt },
+    });
+  return readUsage();
+}
+
 export async function readUsage(): Promise<UsageSnapshot> {
   const dateKey = todayKey();
-  const rows = await db
-    .select()
-    .from(dailyTokenUsage)
-    .where(eq(dailyTokenUsage.dateKey, dateKey));
+  const [rows, dailyBudgetCny] = await Promise.all([
+    db.select().from(dailyTokenUsage).where(eq(dailyTokenUsage.dateKey, dateKey)),
+    readDailyBudgetCny(),
+  ]);
 
   const row = rows[0];
   const estimatedCostCny = row?.estimatedCostCny ?? 0;
   const proactiveCostCny = row?.proactiveCostCny ?? 0;
-  const overBudget = estimatedCostCny >= DAILY_BUDGET_CNY;
-  const proactivePaused = overBudget || proactiveCostCny >= PROACTIVE_DAILY_BUDGET_CNY;
+  const proactiveBudgetCny = Number((dailyBudgetCny * PROACTIVE_BUDGET_RATIO).toFixed(2));
+  const overBudget = estimatedCostCny >= dailyBudgetCny;
+  const proactivePaused = overBudget || proactiveCostCny >= proactiveBudgetCny;
 
-  // Persist the pause flag the first time we cross the line so the console can
-  // show "paused at X" even after a restart.
-  if (row && overBudget && !row.backgroundPaused) {
+  // Sync the persisted pause flag in both directions so raising the budget
+  // mid-day immediately resumes background jobs.
+  if (row && Boolean(row.backgroundPaused) !== overBudget) {
     await db
       .update(dailyTokenUsage)
-      .set({ backgroundPaused: true, updatedAt: new Date().toISOString() })
+      .set({ backgroundPaused: overBudget, updatedAt: new Date().toISOString() })
       .where(eq(dailyTokenUsage.dateKey, dateKey));
   }
 
@@ -138,15 +182,15 @@ export async function readUsage(): Promise<UsageSnapshot> {
     cachedTokens: row?.cachedTokens ?? 0,
     estimatedCostCny,
     proactiveCostCny,
-    proactiveBudgetCny: PROACTIVE_DAILY_BUDGET_CNY,
+    proactiveBudgetCny,
     proactivePaused,
     proactivePercentUsed: Math.min(
       100,
-      Math.round((proactiveCostCny / Math.max(0.01, PROACTIVE_DAILY_BUDGET_CNY)) * 100),
+      Math.round((proactiveCostCny / Math.max(0.01, proactiveBudgetCny)) * 100),
     ),
     backgroundPaused: overBudget,
-    dailyBudgetCny: DAILY_BUDGET_CNY,
-    percentUsed: Math.min(100, Math.round((estimatedCostCny / DAILY_BUDGET_CNY) * 100)),
+    dailyBudgetCny,
+    percentUsed: Math.min(100, Math.round((estimatedCostCny / Math.max(0.01, dailyBudgetCny)) * 100)),
   };
 }
 

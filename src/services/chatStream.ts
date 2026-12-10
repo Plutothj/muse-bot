@@ -3,7 +3,7 @@ import { Agent } from '@mastra/core/agent';
 import { RequestContext } from '@mastra/core/request-context';
 import { createUIMessageStream, createUIMessageStreamResponse, type ModelMessage } from 'ai';
 
-import { defaultModel } from '../mastra/config.js';
+import { defaultModel, visionModel } from '../mastra/config.js';
 import { getLiveSnapshot } from './liveContext.js';
 import { buildLiveContextBlock } from '../mastra/prompts/systemPrompt.js';
 import { beginChatTask, endChatTask, setChatTaskPhase } from './agentStatus.js';
@@ -13,6 +13,8 @@ import {
   finalizeMessage,
   touchThread,
 } from '../storage/spaces.js';
+import { readSandboxFileBytes, readUploadBytes } from '../routes/files.js';
+import { workflowOverview } from './workflowRunner.js';
 import { accountTokens, finishRun, registerRun, TIER_LIMITS } from './runRegistry.js';
 import { guardFor, releaseGuard } from './loopGuard.js';
 import { recordUsage, usageFromChunk } from './tokenBudget.js';
@@ -201,21 +203,78 @@ async function loadImageParts(
         parts.push({ type: 'image', image: image.url, mediaType: image.mediaType });
         continue;
       }
-      const absolute = new URL(image.url, requestUrl);
-      if (absolute.origin !== origin) {
-        console.warn('[chatStream] skipped cross-origin image attachment');
+
+      const parsed = new URL(image.url, requestUrl);
+      const pathname = parsed.pathname;
+
+      // Read local `/uploads/:fileId` directly from MinIO instead of HTTP self-fetch
+      // (which breaks behind Nginx HTTPS redirects or Docker hairpin NAT).
+      if (pathname.startsWith('/uploads/')) {
+        const fileId = pathname.slice('/uploads/'.length).split('/')[0];
+        const loaded = fileId ? await readUploadBytes(fileId) : null;
+        if (!loaded) {
+          console.warn('[chatStream] upload image missing in object store:', fileId);
+          continue;
+        }
+        const mediaType = loaded.contentType.startsWith('image/')
+          ? loaded.contentType
+          : image.mediaType.startsWith('image/')
+            ? image.mediaType
+            : 'image/jpeg';
+        if (loaded.bytes.byteLength === 0 || loaded.bytes.byteLength > MAX_IMAGE_BYTES) {
+          console.warn('[chatStream] upload image size out of range:', loaded.bytes.byteLength);
+          continue;
+        }
+        parts.push({
+          type: 'image',
+          image: `data:${mediaType};base64,${Buffer.from(loaded.bytes).toString('base64')}`,
+          mediaType,
+        });
         continue;
       }
-      const response = await fetch(absolute, {
-        headers: authorization ? { Authorization: authorization } : undefined,
+
+      if (pathname.startsWith('/files/')) {
+        const relative = pathname.slice('/files/'.length);
+        const loaded = relative ? await readSandboxFileBytes(relative) : null;
+        if (!loaded) {
+          console.warn('[chatStream] sandbox image missing:', relative);
+          continue;
+        }
+        const mediaType = loaded.contentType.startsWith('image/')
+          ? loaded.contentType
+          : image.mediaType.startsWith('image/')
+            ? image.mediaType
+            : 'image/jpeg';
+        if (loaded.bytes.byteLength === 0 || loaded.bytes.byteLength > MAX_IMAGE_BYTES) {
+          console.warn('[chatStream] sandbox image size out of range:', loaded.bytes.byteLength);
+          continue;
+        }
+        parts.push({
+          type: 'image',
+          image: `data:${mediaType};base64,${Buffer.from(loaded.bytes).toString('base64')}`,
+          mediaType,
+        });
+        continue;
+      }
+
+      if (parsed.origin !== origin && !/^https?:$/.test(parsed.protocol)) {
+        console.warn('[chatStream] skipped unsupported image url:', image.url);
+        continue;
+      }
+      const response = await fetch(parsed, {
+        headers: parsed.origin === origin && authorization ? { Authorization: authorization } : undefined,
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) {
-        console.warn('[chatStream] image attachment fetch failed', response.status);
+        console.warn('[chatStream] image attachment fetch failed', response.status, parsed.pathname);
         continue;
       }
-      const mediaType = (response.headers.get('content-type') ?? image.mediaType).split(';')[0];
-      if (!mediaType.startsWith('image/')) continue;
+      const headerType = (response.headers.get('content-type') ?? '').split(';')[0].trim();
+      const mediaType = headerType.startsWith('image/')
+        ? headerType
+        : image.mediaType.startsWith('image/')
+          ? image.mediaType
+          : 'image/jpeg';
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
         console.warn('[chatStream] image attachment skipped', bytes.byteLength);
@@ -717,12 +776,15 @@ export async function chatStreamHandler(c: Context) {
     messageId?: string;
   }>();
 
-  const prompt = body.message?.trim() || extractPrompt(body.messages);
-  if (!prompt) return c.json({ error: 'message is required' }, 400);
+  const rawPrompt = body.message?.trim() || extractPrompt(body.messages);
+  const imageAttachments = extractImageAttachments(body.messages);
+  if (!rawPrompt && imageAttachments.length === 0) {
+    return c.json({ error: 'message is required' }, 400);
+  }
+  const prompt = rawPrompt || '请查看我发送的图片并回复。';
 
   // Uploaded images ride as file parts. Start reading them immediately so the
-  // storage fetch overlaps intent routing and memory recall.
-  const imageAttachments = extractImageAttachments(body.messages);
+  // storage read overlaps intent routing and memory recall.
   const imagePartsPromise = loadImageParts(
     imageAttachments,
     c.req.url,
@@ -753,6 +815,18 @@ export async function chatStreamHandler(c: Context) {
   const { mastra } = await import('../mastra/index.js');
   const agent = mastra.getAgent('museAgent');
   const contextPatch = promptContextFromSnapshot(getLiveSnapshot());
+  const workflowsList = await workflowOverview().catch(() => []);
+  const activeWorkflowsText =
+    workflowsList.length === 0
+      ? '暂无自动化工作流'
+      : workflowsList
+          .map(
+            (wf) =>
+              `- [${wf.enabled ? '已启用' : '未启用'}] ${wf.name} (id=${wf.id}, 触发=${wf.trigger.humanLabel}, 输出=${wf.outputSurface}${
+                wf.lastRunStatus ? `, 上次=${wf.lastRunStatus}` : ''
+              })`,
+          )
+          .join('\n');
 
   /**
    * Recalled memory + profile nudge are computed here, not inside the agent's
@@ -905,12 +979,13 @@ export async function chatStreamHandler(c: Context) {
           startFlushTimer();
         };
 
-        const modelInput = buildModelInput(prompt, await imagePartsPromise);
+        const loadedImages = await imagePartsPromise;
+        const modelInput = buildModelInput(prompt, loadedImages);
         const result = await agent.stream(modelInput as never, {
           memory: { thread: threadId, resource: resourceId },
           requestContext,
           maxSteps: limits.maxSteps,
-          model: route.model,
+          model: loadedImages.length > 0 ? visionModel : route.model,
           abortSignal: run.controller.signal,
           // Guarantee the final step — or any step after a loop-guard block —
           // cannot invoke another tool and must produce natural prose.
@@ -928,9 +1003,13 @@ export async function chatStreamHandler(c: Context) {
           //  4. the plan hint when the router judged the turn splittable
           context: (() => {
             const injected: Array<{ role: 'system'; content: string }> = [];
-            if (contextPatch) {
-              injected.push({ role: 'system', content: buildLiveContextBlock(contextPatch) });
-            }
+            injected.push({
+              role: 'system',
+              content: buildLiveContextBlock({
+                ...(contextPatch ?? {}),
+                activeWorkflows: activeWorkflowsText,
+              }),
+            });
 
             // Memory recall is query-dependent (`recalledFacts`, `episodes`), so
             // it belongs here and never in the system prompt. Running it here

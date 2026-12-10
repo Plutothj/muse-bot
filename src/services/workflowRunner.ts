@@ -21,9 +21,14 @@ import type {
   WorkflowTrigger,
 } from '../types/spaces.js';
 import { pushToClients } from './serverPush.js';
+import { deliverToUser } from '../ws/deviceHub.js';
 import { beginBackgroundTask, endBackgroundTask } from './agentStatus.js';
 import { createMessage, upsertFeed } from '../storage/spaces.js';
-import { finishRun, registerRun, type ActiveRun } from './runRegistry.js';
+import { eq } from 'drizzle-orm';
+
+import { db } from '../db/index.js';
+import { workflowRuns as workflowRunsTable } from '../db/schema.js';
+import { finishRun, getRun, registerRun, type ActiveRun } from './runRegistry.js';
 import { AUTOMATION_WORKFLOW_NAME } from '../mastra/workflows/user-automation-workflow.js';
 
 /**
@@ -498,6 +503,7 @@ async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promi
 
   if (workflow.outputSurface === 'feed') {
     const id = `feed-${randomUUID()}`;
+    const summaryBullets = outputs.map((text) => text.trim()).filter(Boolean);
     await upsertFeed({
       id,
       title: workflow.name,
@@ -507,8 +513,35 @@ async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promi
         hour: '2-digit',
         minute: '2-digit',
       }),
-      summaryBullets: outputs.map((text) => text.slice(0, 160)),
+      summaryBullets,
     });
+    const preview = summaryBullets.join(' · ').replace(/\s+/g, ' ').slice(0, 140);
+    await deliverToUser(
+      {
+        type: 'thread_message',
+        threadId: 'main',
+        messageId: id,
+        parts: [
+          {
+            type: 'data-feed-updated',
+            data: {
+              feedId: id,
+              kind: 'workflow_feed',
+              title: workflow.name,
+              body: preview,
+              notify: true,
+            },
+          },
+        ],
+        createdAt: new Date().toISOString(),
+      },
+      {
+        title: `${workflow.name} 已生成`,
+        body: preview,
+        data: { kind: 'briefing', feedId: id },
+        identifier: `briefing-${id}`,
+      },
+    );
     return id;
   }
 
@@ -521,7 +554,15 @@ async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promi
       { type: 'text', text: `自动化「${workflow.name}」执行完成：\n\n${summary}` },
     ];
   const message = await createMessage({ id, threadId: 'main', role: 'assistant', parts, status: 'done' });
-  pushToClients({ type: 'thread_message', threadId: 'main', messageId: id, parts, createdAt: message.createdAt });
+  await deliverToUser(
+    { type: 'thread_message', threadId: 'main', messageId: id, parts, createdAt: message.createdAt },
+    {
+      title: `${workflow.name} 已完成`,
+      body: summary.replace(/\s+/g, ' ').slice(0, 140),
+      data: { kind: 'chat_reply', threadId: 'main', messageId: id, workflowId: workflow.id },
+      identifier: `wf-reply-${workflow.id}`,
+    },
+  );
   return id;
 }
 
@@ -607,13 +648,65 @@ export async function toggleWorkflow(id: string, enabled: boolean): Promise<Work
 export async function workflowOverview(): Promise<
   Array<WorkflowRecord & { lastRunAt?: string; lastRunStatus?: WorkflowStatus }>
 > {
-  const workflows = await listWorkflows();
+  const [{ computeNextRunAt, resolveSchedulerTimezone }, workflows] = await Promise.all([
+    import('./schedulerHarness.js'),
+    listWorkflows(),
+  ]);
+  const defaultTz = resolveSchedulerTimezone();
   return Promise.all(
     workflows.map(async (workflow) => {
       const runs = await listWorkflowRuns(workflow.id, 1);
-      return { ...workflow, lastRunAt: runs[0]?.startedAt, lastRunStatus: runs[0]?.status };
+      const nextRunAt =
+        workflow.enabled && workflow.trigger.type === 'cron' && workflow.trigger.cronExpr
+          ? workflow.nextRunAt ?? computeNextRunAt(workflow.trigger.cronExpr, workflow.timezone ?? defaultTz) ?? undefined
+          : undefined;
+      return {
+        ...workflow,
+        nextRunAt,
+        timezone: workflow.timezone ?? defaultTz,
+        lastRunAt: runs[0]?.startedAt,
+        lastRunStatus: runs[0]?.status,
+      };
     }),
   );
+}
+
+/**
+ * Reaps orphaned `running` workflow_runs whose in-process execution no longer exists
+ * (e.g. after a server crash or container restart) so they don't spin forever.
+ */
+export async function reapStuckWorkflowRuns(maxAgeMs = 10 * 60_000): Promise<number> {
+  const rows = await db
+    .select()
+    .from(workflowRunsTable)
+    .where(eq(workflowRunsTable.status, 'running'));
+  const now = Date.now();
+  let reaped = 0;
+
+  for (const row of rows) {
+    if (getRun(row.id)) continue;
+    const startedMs = Date.parse(row.startedAt);
+    if (Number.isFinite(startedMs) && now - startedMs < maxAgeMs) continue;
+
+    const existingLogs = (row.logs ?? []) as WorkflowRunRecord['logs'];
+    const finishedAt = new Date().toISOString();
+    const logs: WorkflowRunRecord['logs'] = [
+      ...existingLogs,
+      { at: finishedAt, message: '执行因服务重启或超时中断，已自动回收。', level: 'error' },
+    ];
+    await recordWorkflowRun({
+      id: row.id,
+      workflowId: row.workflowId,
+      status: 'failed',
+      logs,
+      startedAt: row.startedAt,
+      finishedAt,
+    });
+    emitRun(row.workflowId, row.id, 'failed', logs);
+    reaped += 1;
+  }
+
+  return reaped;
 }
 
 export async function workflowRuns(workflowId: string): Promise<WorkflowRunRecord[]> {

@@ -27,6 +27,7 @@ export type MusePromptContext = {
   pendingPackagesAndTasks: string;
   memorySummary: string;
   activeGoals: string;
+  activeWorkflows: string;
   userProfile: string;
 };
 
@@ -59,6 +60,7 @@ const defaults: MusePromptContext = {
   pendingPackagesAndTasks: '暂无',
   memorySummary: '暂无长期记忆摘要',
   activeGoals: '暂无进行中的目标',
+  activeWorkflows: '暂无自动化工作流',
   userProfile: '',
 };
 
@@ -143,6 +145,7 @@ ${ctx.userProfile}
 - 用户说"从公司回家""去公司要多久"时，**先查地点库，不要直接反问地址**。
 - 行程规划类请求优先用 plan_trip（它会自己 resolve_place）。
 - 只是想算一段路时，用 resolve_place 拿坐标，再 estimate_route。
+- 当用户在对话中告知或变更家、公司、常去地址时，主动用 \`save_place\`（对应 \`home\`/\`office\`/\`gym\`）把坐标同步进统一地点库，端侧会自动按默认半径更新到达/离开地理围栏，**绝不要让用户去设置里手动配置围栏**。
 - 只有在地点库里确实找不到、用户也没给过地址时，才问用户。
 ## Tools You Must Use (never simulate their effects in prose)
 - \`request_user_approval\`：**任何对外发送、删除共享数据、付款、修改他人日程**前必须调用；未拿到 \`approved: true\` 前不得继续，也不得用文字"征求同意"代替。
@@ -154,7 +157,7 @@ ${ctx.userProfile}
   - **隐私占位符**：消息或工具结果里的 \`[PHONE_1]\`、\`[ADDR_1]\`、\`[PERSON_1]\`、\`[ID_1]\`、\`[BANK_1]\`、\`[OTP_1]\` 代表本机已知的真实值。调用设备工具时必须原样传递（例如 device.send_sms 的 phoneNumber），不要还原、拆分、猜测或编造新值；回复中可原样引用，App 会在本机还原给用户。不要因为看到占位符就拒绝执行或要求用户重新提供。
 - \`dispatch_parallel_plan\`：任务可拆成多块时使用，一个计划最多 6 条泳道；互不依赖的直接并行，有先后顺序的用 \`dependsOn\` 填前置任务的序号（从 1 开始，只能指向前面），下游会自动收到前置任务的结果。不要让用户看到一堆并列卡片。
 - \`propose_user_workflow\`：用户说"以后/每天早上/每次我…就…"这类自动化需求时，先提案，由用户点击启用后才生效。
-- \`run_user_workflow\`：当用户要求“先试跑一次”或立即执行某个已启用的自动化工作流时，直接调用它启动后台试跑并向用户交代结果输出位置。
+- \`list_user_workflows\` / \`run_user_workflow\`：当用户询问某个自动化工作流是否已启用、有哪些自动化、或要求“先试跑一次”/立即执行时，**必须**以本轮上下文里的 \`<active_workflows>\` 或 \`list_user_workflows\` 的实时返回为准（绝不要凭旧聊天记忆里的 \`enabled: false\` 断言未启用）。
 
 ## 交互卡片选择铁律
 1. **低风险可逆操作（新建日程、设闹钟、记待办、更新记忆）**：直接执行，不要反问"要不要帮你做"；执行后给出可撤销回执。
@@ -201,7 +204,11 @@ export function buildLiveContextBlock(overrides: Partial<MusePromptContext> = {}
 - 手机端权限状态：${ctx.devicePermissions}
 - 实时天气预警：${ctx.weatherAlertOrSummary}
 - 待处理快递/待办摘要：${ctx.pendingPackagesAndTasks}
-</user_live_context>`;
+</user_live_context>
+
+<active_workflows>
+${ctx.activeWorkflows}
+</active_workflows>`;
 }
 
 /**

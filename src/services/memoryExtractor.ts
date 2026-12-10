@@ -7,6 +7,7 @@ import { db } from '../db/index.js';
 import { eq } from 'drizzle-orm';
 import { forgetProfileField, PROFILE_FIELDS, startProfileSourceTask, syncWorkingMemoryField } from './userProfile.js';
 import { listFacts } from '../storage/memory.js';
+import { removePlaceLinkedToFact, syncMemoryFactToPlace } from '../storage/places.js';
 
 /**
  * Asynchronous fact extraction.
@@ -129,17 +130,26 @@ export async function extractMemory(input: {
       const confirmed = existing.find((item) => item.factKey === fact.factKey && item.confidence >= 1);
       if (confirmed && confirmed.content !== fact.content) continue;
       await syncWorkingMemoryField(fact.factKey, fact.content, { sourceTask });
+      void syncMemoryFactToPlace(fact.factKey, fact.content).catch(() => undefined);
       profileWritten += 1;
     }
     for (const request of safe.forget.filter((item) => profileKeys.has(item.factKey))) {
       await forgetProfileField(request.factKey);
+      void removePlaceLinkedToFact(request.factKey).catch(() => undefined);
     }
+    const nonProfileFacts = safe.facts.filter((item) => !profileKeys.has(item.factKey));
     const outcome = await applyExtraction({
-      facts: safe.facts.filter((item) => !profileKeys.has(item.factKey)),
+      facts: nonProfileFacts,
       forget: safe.forget.filter((item) => !profileKeys.has(item.factKey)),
       episode: safe.episode,
       threadId: input.threadId,
     });
+    for (const fact of nonProfileFacts) {
+      void syncMemoryFactToPlace(fact.factKey, fact.content).catch(() => undefined);
+    }
+    for (const req of safe.forget.filter((item) => !profileKeys.has(item.factKey))) {
+      void removePlaceLinkedToFact(req.factKey).catch(() => undefined);
+    }
     console.log(
       `[memory] extracted ${outcome.written} facts, forgot ${outcome.forgotten}${outcome.episode ? ', 1 episode' : ''}`,
     );
@@ -178,15 +188,20 @@ export async function applyUserEdit(input: {
       },
     ],
   });
+  void syncMemoryFactToPlace(input.factKey, input.content).catch(() => undefined);
 }
 
 /** Removes a fact outright (hard delete) when the user asks from the console. */
 export async function forgetFactById(id: string): Promise<boolean> {
-  const rows = await db.select({ id: memoryFacts.id }).from(memoryFacts).where(eq(memoryFacts.id, id));
+  const rows = await db
+    .select({ id: memoryFacts.id, factKey: memoryFacts.factKey })
+    .from(memoryFacts)
+    .where(eq(memoryFacts.id, id));
   if (rows.length === 0) return false;
   await db
     .update(memoryFacts)
     .set({ status: 'deleted', updatedAt: new Date().toISOString() })
     .where(eq(memoryFacts.id, id));
+  void removePlaceLinkedToFact(rows[0].factKey).catch(() => undefined);
   return true;
 }

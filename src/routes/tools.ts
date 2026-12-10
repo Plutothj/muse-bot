@@ -26,7 +26,8 @@ import {
   toGcj02,
 } from '../services/amap.js';
 import { inferPlaceTag } from '../services/placeTag.js';
-import { deletePlace, findPlace, listPlaces, savePlace } from '../storage/places.js';
+import { deletePlace, findPlace, listPlaces, savePlace, defaultRadiusForPlace } from '../storage/places.js';
+import { pushToClients } from '../services/serverPush.js';
 import { suggestPlaces } from '../services/amap.js';
 
 /**
@@ -419,7 +420,15 @@ tools.get('/location/weather', async (c) => {
 // Saved places (home / office / gym …) used by the trip planner
 // ---------------------------------------------------------------------------
 
-tools.get('/places', async (c) => c.json({ places: await listPlaces() }));
+tools.get('/places', async (c) => {
+  const places = await listPlaces();
+  return c.json({
+    places: places.map((place) => ({
+      ...place,
+      defaultRadius: defaultRadiusForPlace(place.key),
+    })),
+  });
+});
 
 /**
  * Saves a place in two ways:
@@ -445,6 +454,7 @@ tools.post('/places', async (c) => {
       address: body.address,
       source: 'user',
     });
+    pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
     return c.json(place, 201);
   }
 
@@ -464,11 +474,15 @@ tools.post('/places', async (c) => {
     address: resolved.address,
     source: 'geocoded',
   });
+  pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
   return c.json(place, 201);
 });
 
 tools.delete('/places/:key', async (c) => {
   const removed = await deletePlace(c.req.param('key'));
+  if (removed) {
+    pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
+  }
   return c.json({ removed });
 });
 

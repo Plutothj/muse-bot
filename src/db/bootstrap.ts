@@ -327,6 +327,26 @@ const statements: string[] = [
     resolved_at TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_interactions_thread ON interactions(thread_id, created_at)`,
+
+  // ---- Durable Harness Scheduler ----
+  `CREATE TABLE IF NOT EXISTS scheduler_jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    cron_expr TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT,
+    last_run_at TEXT,
+    last_status TEXT,
+    last_error TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    retry_at TEXT,
+    lease_owner TEXT,
+    lease_until INTEGER,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_due ON scheduler_jobs(enabled, next_run_at)`,
 ];
 
 let initialized: Promise<void> | null = null;
@@ -341,9 +361,12 @@ async function run(): Promise<void> {
   await ensureColumn('artifacts', 'version', 'INTEGER DEFAULT 1');
   await ensureColumn('user_workflows', 'description', "TEXT NOT NULL DEFAULT ''");
   await ensureColumn('user_workflows', 'consecutive_failures', 'INTEGER DEFAULT 0');
-  // Per-connector read/write switches (see userSettings in schema.ts).
+  await ensureColumn('user_workflows', 'timezone', 'TEXT');
+  await ensureColumn('user_workflows', 'next_run_at', 'TEXT');
+  // Per-connector read/write switches & custom budget (see userSettings in schema.ts).
   await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
   await ensureColumn('user_settings', 'shadow_mode', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('user_settings', 'daily_budget_cny', 'REAL');
   // Independent proactive brain spend & draft-approval caps + deferred TTLs.
   await ensureColumn('daily_token_usage', 'proactive_cost_cny', 'REAL DEFAULT 0');
   await ensureColumn('proactive_daily_budget', 'proactive_draft_approvals', 'INTEGER DEFAULT 0');

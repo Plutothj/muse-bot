@@ -5,32 +5,36 @@ import { upsertFeed } from '../storage/spaces.js';
 import { getLiveSnapshot } from './liveContext.js';
 import { getRainOutlook } from './weather.js';
 import { runWorkflow } from './workflowRunner.js';
-import { pushToClients } from './serverPush.js';
+import { deliverToUser } from '../ws/deviceHub.js';
 import { isBackgroundBudgetPaused } from './tokenBudget.js';
 import { rebuildMemoryMirrors } from './memoryRetriever.js';
 import { crystallizeSkills } from './skillCrystallizer.js';
 import { runProactiveBrain } from './proactiveBrainRunner.js';
+import {
+  computeNextRunAt,
+  disableHarnessJob,
+  getSchedulerSnapshot,
+  registeredHarnessJobIds,
+  registerHarnessJob,
+  resolveSchedulerTimezone,
+  startSchedulerHarnessLoop,
+  stopSchedulerHarnessLoop,
+} from './schedulerHarness.js';
 
 /** Last calendar event checked by the pre-event patrol so we only wake once per event. */
 let lastPreEventKey = '';
 
 /**
- * Background scheduler.
+ * Background scheduler backed by the durable `schedulerHarness`.
  *
- * Three fixed jobs (morning brief, evening recap, nightly memory tidy) plus one
- * hot-reloadable job per enabled user workflow. Cron expressions are local time;
- * CATCH_UP keeps a missed run from silently vanishing on a restart.
+ * All system crons, heartbeats, and enabled user workflows are registered with an
+ * explicit local timezone (default `Asia/Shanghai`), persisted `next_run_at`
+ * cursors, single-flight DB leases, misfire catch-up (60m window), and bounded
+ * retry backoff so restarts never silently swallow scheduled runs.
  */
 
-type NamedJob = { name: string; job: Cron };
-
-const jobs: NamedJob[] = [];
-const workflowJobs = new Map<string, Cron>();
+let schedulerStarted = false;
 let memoryCache = '';
-
-function track(name: string, job: Cron): void {
-  jobs.push({ name, job });
-}
 
 function isSchedulerEnabled(): boolean {
   return process.env.MUSE_CRON_ENABLED !== 'false';
@@ -74,14 +78,28 @@ async function morningBrief(): Promise<void> {
     editionLabel: `早安简报 · ${new Date().toLocaleDateString('zh-CN')}`,
     summaryBullets: bullets,
   });
-  pushToClients({
-    type: 'thread_message',
-    threadId: 'main',
-    messageId: id,
-    parts: [{ type: 'data-feed-updated', data: { feedId: id, kind: 'morning' } }],
-    createdAt: new Date().toISOString(),
-  });
-  console.log('[cron] morning brief written (fallback)');
+  const preview = bullets.join(' · ').slice(0, 140);
+  await deliverToUser(
+    {
+      type: 'thread_message',
+      threadId: 'main',
+      messageId: id,
+      parts: [
+        {
+          type: 'data-feed-updated',
+          data: { feedId: id, kind: 'morning_brief', title: '早安简报', body: preview, notify: true },
+        },
+      ],
+      createdAt: new Date().toISOString(),
+    },
+    {
+      title: '早安简报已送达',
+      body: preview,
+      data: { kind: 'briefing', feedId: id },
+      identifier: `briefing-${id}`,
+    },
+  );
+  console.log('[cron] morning brief written & notified (fallback)');
 }
 
 async function eveningRecap(): Promise<void> {
@@ -114,7 +132,28 @@ async function eveningRecap(): Promise<void> {
     editionLabel: `晚安复盘 · ${new Date().toLocaleDateString('zh-CN')}`,
     summaryBullets: bullets,
   });
-  console.log('[cron] evening recap written (fallback)');
+  const preview = bullets.join(' · ').slice(0, 140);
+  await deliverToUser(
+    {
+      type: 'thread_message',
+      threadId: 'main',
+      messageId: id,
+      parts: [
+        {
+          type: 'data-feed-updated',
+          data: { feedId: id, kind: 'evening_recap', title: '晚安复盘', body: preview, notify: true },
+        },
+      ],
+      createdAt: new Date().toISOString(),
+    },
+    {
+      title: '晚安复盘已送达',
+      body: preview,
+      data: { kind: 'briefing', feedId: id },
+      identifier: `briefing-${id}`,
+    },
+  );
+  console.log('[cron] evening recap written & notified (fallback)');
 }
 
 /**
@@ -237,7 +276,7 @@ export function inspectCronExpression(
 ): { intervalMinutes: number; nextRunAt: string } | null {
   if (!expr.trim()) return null;
   try {
-    const timezone = process.env.MUSE_TIMEZONE ?? 'Asia/Shanghai';
+    const timezone = resolveSchedulerTimezone();
     const probe = new Cron(expr, { paused: true, timezone });
     const runs = probe.nextRuns(2) as Date[];
     probe.stop();
@@ -251,41 +290,48 @@ export function inspectCronExpression(
   }
 }
 
-/** Re-registers one cron job per enabled workflow. Safe to call repeatedly. */
+/** Re-registers enabled user workflows inside the durable harness scheduler. Safe to call repeatedly. */
 export async function syncWorkflowSchedules(): Promise<void> {
   if (!isSchedulerEnabled()) return;
 
+  const timezone = resolveSchedulerTimezone();
   const workflows = await listWorkflows();
-  const enabledCronIds = new Set<string>();
+  const enabledJobIds = new Set<string>();
 
   for (const workflow of workflows) {
     if (!workflow.enabled || workflow.trigger.type !== 'cron') continue;
     const expr = workflow.trigger.cronExpr;
     if (!expr) continue;
-    enabledCronIds.add(workflow.id);
+    const jobId = `wf:${workflow.id}`;
 
-    const existing = workflowJobs.get(workflow.id);
-    // Reload if the expression changed; Croner exposes the source pattern.
-    if (existing && existing.getPattern() === expr) continue;
-    existing?.stop();
-
-    try {
-      const job = new Cron(expr, { name: `workflow:${workflow.id}`, protect: true }, () => {
-        void runWorkflow({ workflowId: workflow.id, reason: 'cron' }).catch((error) =>
-          console.warn(`[cron] workflow ${workflow.id} failed`, error),
-        );
-      });
-      workflowJobs.set(workflow.id, job);
-      console.log(`[cron] workflow ${workflow.name} scheduled: ${expr}`);
-    } catch (error) {
-      console.warn(`[cron] invalid cron expression for ${workflow.id}: ${expr}`, error);
+    if (!computeNextRunAt(expr, timezone)) {
+      console.warn(`[cron] invalid cron expression for ${workflow.id}: ${expr}`);
+      continue;
     }
+
+    enabledJobIds.add(jobId);
+    const nextRunAt = await registerHarnessJob({
+      id: jobId,
+      kind: 'user_workflow',
+      name: workflow.name,
+      cronExpr: expr,
+      timezone,
+      retryable: true,
+      misfireWindowMs: 60 * 60_000,
+      execute: async () => {
+        const res = await runWorkflow({ workflowId: workflow.id, reason: 'cron' });
+        if (res.status === 'failed') {
+          const errLog = [...res.logs].reverse().find((entry) => entry.level === 'error')?.message;
+          throw new Error(errLog || `自动化「${workflow.name}」执行失败`);
+        }
+      },
+    });
+    console.log(`[cron] workflow ${workflow.name} scheduled (${timezone}): ${expr} -> next ${nextRunAt}`);
   }
 
-  for (const [id, job] of workflowJobs) {
-    if (enabledCronIds.has(id)) continue;
-    job.stop();
-    workflowJobs.delete(id);
+  for (const jobId of registeredHarnessJobIds()) {
+    if (!jobId.startsWith('wf:') || enabledJobIds.has(jobId)) continue;
+    await disableHarnessJob(jobId);
   }
 }
 
@@ -369,34 +415,79 @@ export async function startScheduler(): Promise<void> {
     console.log('[cron] scheduler disabled via MUSE_CRON_ENABLED=false');
     return;
   }
-  if (jobs.length > 0) return;
+  if (schedulerStarted) return;
+  schedulerStarted = true;
 
-  const timezone = process.env.MUSE_TIMEZONE;
+  const timezone = resolveSchedulerTimezone();
 
-  track('morning-brief', new Cron('0 8 * * *', { timezone, protect: true }, () => void morningBrief()));
-  track('evening-recap', new Cron('30 21 * * *', { timezone, protect: true }, () => void eveningRecap()));
-  track('memory-tidy', new Cron('0 3 * * *', { timezone, protect: true }, () => void nightlyMemoryTidy()));
-  // Low-frequency daytime smart patrol (~every 90-120m); short-circuits cleanly if world state hasn't changed.
-  track(
-    'brain-smart-patrol',
-    new Cron('30 9,11,13,15,17,19 * * *', { timezone, protect: true }, () => void smartPatrol()),
-  );
-  // Pre-meeting / pre-event window check (wakes Brain only when an event starts in 20-45m).
-  track(
-    'brain-pre-event',
-    new Cron('*/15 * * * *', { timezone, protect: true }, () => void preEventWindowCheck()),
-  );
+  await Promise.all([
+    registerHarnessJob({
+      id: 'sys:morning-brief',
+      kind: 'system_cron',
+      name: '早安简报',
+      cronExpr: '0 8 * * *',
+      timezone,
+      retryable: true,
+      misfireWindowMs: 60 * 60_000,
+      execute: morningBrief,
+    }),
+    registerHarnessJob({
+      id: 'sys:evening-recap',
+      kind: 'system_cron',
+      name: '晚安复盘',
+      cronExpr: '30 21 * * *',
+      timezone,
+      retryable: true,
+      misfireWindowMs: 60 * 60_000,
+      execute: eveningRecap,
+    }),
+    registerHarnessJob({
+      id: 'sys:memory-tidy',
+      kind: 'system_cron',
+      name: '夜间记忆整理',
+      cronExpr: '0 3 * * *',
+      timezone,
+      retryable: false,
+      misfireWindowMs: 30 * 60_000,
+      execute: nightlyMemoryTidy,
+    }),
+    registerHarnessJob({
+      id: 'sys:brain-smart-patrol',
+      kind: 'heartbeat',
+      name: '日间感知巡检',
+      cronExpr: '30 9,11,13,15,17,19 * * *',
+      timezone,
+      retryable: false,
+      misfireWindowMs: 25 * 60_000,
+      execute: smartPatrol,
+    }),
+    registerHarnessJob({
+      id: 'sys:brain-pre-event',
+      kind: 'heartbeat',
+      name: '会前窗口检查',
+      cronExpr: '*/15 * * * *',
+      timezone,
+      retryable: false,
+      misfireWindowMs: 10 * 60_000,
+      execute: preEventWindowCheck,
+    }),
+    registerHarnessJob({
+      id: 'sys:deferred-drain',
+      kind: 'heartbeat',
+      name: '延迟通知重试',
+      cronExpr: '*/10 * * * *',
+      timezone,
+      retryable: false,
+      misfireWindowMs: 8 * 60_000,
+      execute: drainDeferred,
+    }),
+  ]);
 
   await syncWorkflowSchedules();
-  // Deferred notices blocked by a meeting/drive/quiet hours are retried every
-  // 10 minutes. The drain re-runs the full Silence Gate, so a still-blocked
-  // context simply keeps waiting rather than forcing a delivery.
-  track(
-    'deferred-drain',
-    new Cron('*/10 * * * *', { timezone, protect: true }, () => void drainDeferred()),
-  );
+  startSchedulerHarnessLoop();
+
   console.log(
-    '[cron] scheduler started (08:00 brief, 21:30 recap, daytime smart patrol, 15m pre-event check, 03:00 memory tidy, 10m deferred drain)',
+    `[cron] harness scheduler started (${timezone}, 20s durable tick, catch-up=60m, backoff=2m/5m)`,
   );
 }
 
@@ -413,12 +504,12 @@ async function drainDeferred(): Promise<void> {
 }
 
 export function stopScheduler(): void {
-  for (const { job } of jobs) job.stop();
-  jobs.length = 0;
-  for (const job of workflowJobs.values()) job.stop();
-  workflowJobs.clear();
+  schedulerStarted = false;
+  stopSchedulerHarnessLoop();
 }
 
 export function scheduledJobNames(): string[] {
-  return jobs.map((entry) => entry.name);
+  return registeredHarnessJobIds().map((id) => id.replace(/^sys:/, ''));
 }
+
+export { getSchedulerSnapshot };

@@ -171,6 +171,8 @@ export const savePlaceTool = createTool({
   outputSchema: z.object({ saved: z.boolean(), key: z.string() }),
   execute: async (input) => {
     await savePlace({ ...input, source: 'geocoded' });
+    const { pushToClients } = await import('../../services/serverPush.js');
+    pushToClients({ type: 'places_updated', updatedAt: new Date().toISOString() });
     return { saved: true, key: input.key };
   },
 });

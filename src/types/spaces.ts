@@ -119,6 +119,8 @@ export type WorkflowRecord = {
   outputSurface: WorkflowOutputSurface;
   lastRunAt?: string;
   lastRunStatus?: WorkflowStatus;
+  nextRunAt?: string;
+  timezone?: string;
   createdAt: string;
   updatedAt: string;
 };

@@ -626,13 +626,35 @@ async function executeBrainCore(
         : [body].filter(Boolean);
 
     await upsertFeed({ id: feedId, title, editionLabel, summaryBullets: bullets });
-    pushToClients({
-      type: 'thread_message',
-      threadId: 'main',
-      messageId: feedId,
-      parts: [{ type: 'data-feed-updated', data: { feedId, kind: world.trigger.kind } }],
-      createdAt: now.toISOString(),
-    });
+    const shouldNotifyBrief =
+      world.trigger.kind === 'morning_brief' || world.trigger.kind === 'evening_recap';
+    const feedPreview = bullets.join(' · ').slice(0, 140) || body;
+    await deliverToUser(
+      {
+        type: 'thread_message',
+        threadId: 'main',
+        messageId: feedId,
+        parts: [
+          {
+            type: 'data-feed-updated',
+            data: {
+              feedId,
+              kind: world.trigger.kind,
+              title,
+              body: feedPreview,
+              notify: shouldNotifyBrief,
+            },
+          },
+        ],
+        createdAt: now.toISOString(),
+      },
+      {
+        title,
+        body: feedPreview,
+        data: { kind: 'briefing', feedId },
+        identifier: `briefing-${feedId}`,
+      },
+    );
     await recordTopicCooldown(decision.dedupTopic, decision.cooldownHours);
     outcome = guardrailNote ? `feed (${guardrailNote})` : 'feed';
   } else if (effectiveAction === 'create_idea') {

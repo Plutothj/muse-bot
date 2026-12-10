@@ -2,12 +2,13 @@ import { Hono } from 'hono';
 import type { HonoBindings, HonoVariables } from '@mastra/hono';
 
 import { abortRun, abortThreadRuns, activeRunCount, getRun, listActiveRuns } from '../services/runRegistry.js';
-import { isBackgroundBudgetPaused, readUsage } from '../services/tokenBudget.js';
+import { isBackgroundBudgetPaused, readUsage, writeDailyBudgetCny } from '../services/tokenBudget.js';
 import { listRecentEvents } from '../storage/events.js';
 import { listAuditLogs, rollbackAction } from '../services/rollbackEngine.js';
 import { createMessage } from '../storage/spaces.js';
 import { pushToClients } from '../services/serverPush.js';
 import { getAgentStatus } from '../services/agentStatus.js';
+import { getSchedulerSnapshot } from '../services/schedulerHarness.js';
 import { getLiveSnapshot } from '../services/liveContext.js';
 import { listGoals, listApprovals, listFeed, listIdeas } from '../storage/spaces.js';
 
@@ -175,10 +176,25 @@ runtime.post('/a2ui/actions', async (c) => {
 // Budget & activity console data
 // ---------------------------------------------------------------------------
 
+runtime.get('/scheduler', async (c) => c.json(await getSchedulerSnapshot()));
+
 runtime.get('/usage', async (c) => {
   const usage = await readUsage();
   return c.json({ ...usage, activeRuns: activeRunCount() });
 });
+
+async function handleSetBudget(c: { req: { json: <T>() => Promise<T> }; json: (data: unknown, status?: number) => Response }) {
+  const body = await c.req.json<{ dailyBudgetCny?: unknown }>().catch(() => ({} as { dailyBudgetCny?: unknown }));
+  const raw = Number(body.dailyBudgetCny);
+  if (!Number.isFinite(raw) || raw < 0.1 || raw > 100_000) {
+    return c.json({ error: '每日推理预算需为 0.1 ~ 100000 之间的数字' }, 400);
+  }
+  const usage = await writeDailyBudgetCny(raw);
+  return c.json({ ...usage, activeRuns: activeRunCount() });
+}
+
+runtime.put('/usage/budget', handleSetBudget as never);
+runtime.post('/usage/budget', handleSetBudget as never);
 
 runtime.get('/usage/paused', async (c) => c.json({ paused: await isBackgroundBudgetPaused() }));
 

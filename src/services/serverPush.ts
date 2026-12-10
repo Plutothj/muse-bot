@@ -60,7 +60,8 @@ export type ServerPushEvent =
         identifier?: string;
         createdAt: string;
       };
-    };
+    }
+  | { type: 'places_updated'; updatedAt: string };
 
 type Pusher = (event: ServerPushEvent) => number;
 

@@ -584,6 +584,48 @@ export const requestHumanTakeover = createTool({
   },
 });
 
+/** Lets the agent query the live state of all user automation workflows. */
+export const listUserWorkflowsTool = createTool({
+  id: 'list_user_workflows',
+  description:
+    'List all user automation workflows with their live enabled/disabled status, trigger schedule/event, output surface, and last run status. Always call this before stating whether an automation is enabled.',
+  inputSchema: z.object({
+    enabledOnly: z.boolean().optional().describe('Set true to return only enabled workflows'),
+  }),
+  outputSchema: z.object({
+    count: z.number(),
+    items: z.array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        description: z.string(),
+        enabled: z.boolean(),
+        triggerLabel: z.string(),
+        outputSurface: z.string(),
+        lastRunStatus: z.string().optional(),
+        lastRunAt: z.string().optional(),
+      }),
+    ),
+  }),
+  execute: async (input) => {
+    const list = await workflowOverview();
+    const filtered = input.enabledOnly ? list.filter((item) => item.enabled) : list;
+    return {
+      count: filtered.length,
+      items: filtered.map((item) => ({
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        enabled: item.enabled,
+        triggerLabel: item.trigger.humanLabel,
+        outputSurface: item.outputSurface,
+        lastRunStatus: item.lastRunStatus,
+        lastRunAt: item.lastRunAt,
+      })),
+    };
+  },
+});
+
 /** Lets the agent trigger an enabled user workflow on demand (e.g. "先试跑一次"). */
 export const runUserWorkflowTool = createTool({
   id: 'run_user_workflow',
@@ -601,11 +643,19 @@ export const runUserWorkflowTool = createTool({
   }),
   execute: async (input) => {
     const list = await workflowOverview();
-    const target = input.workflowId
+    let target = input.workflowId
       ? list.find((item) => item.id === input.workflowId)
       : input.nameQuery
-        ? list.find((item) => item.name.includes(input.nameQuery!))
-        : list[0];
+        ? list.find((item) => item.enabled && item.name.includes(input.nameQuery!)) ??
+          list.find((item) => item.name.includes(input.nameQuery!))
+        : list.find((item) => item.enabled) ?? list[0];
+
+    // If a stale disabled id was passed from memory while an enabled workflow with the same name exists, prefer the enabled one.
+    if (target && !target.enabled && input.workflowId) {
+      const enabledTwin = list.find((item) => item.enabled && item.name === target!.name);
+      if (enabledTwin) target = enabledTwin;
+    }
+
     if (!target) {
       return { ok: false, message: '没有找到对应的自动化工作流。' };
     }
@@ -643,6 +693,7 @@ export const uiTools = {
   publish_feed: publishFeed,
   dispatch_parallel_plan: dispatchParallelPlan,
   propose_user_workflow: proposeUserWorkflow,
+  list_user_workflows: listUserWorkflowsTool,
   run_user_workflow: runUserWorkflowTool,
   run_user_skill: runUserSkill,
 };
