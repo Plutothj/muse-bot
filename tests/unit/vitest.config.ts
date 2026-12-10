@@ -6,6 +6,7 @@ export default defineConfig({
       'tests/unit/memory-regressions.test.ts',
       'tests/unit/scheduler-harness.test.ts',
       'tests/unit/loop-guard-and-briefing.test.ts',
+      'tests/unit/model-config.test.ts',
     ],
     environment: 'node',
   },

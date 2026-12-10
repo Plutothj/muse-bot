@@ -19,6 +19,7 @@ import skills from './routes/skills.js'
 import tools from './routes/tools.js'
 import runtime from './routes/runtime.js'
 import files from './routes/files.js'
+import models from './routes/models.js'
 import { createDeviceUpgrade } from './ws/routes.js'
 import { listConnectedDevices, primaryDeviceId } from './ws/deviceHub.js'
 import { startScheduler } from './services/cronScheduler.js'
@@ -56,7 +57,7 @@ app.use('*', async (c, next) => {
     c.header('Access-Control-Allow-Credentials', 'true')
   }
   if (c.req.method === 'OPTIONS') {
-    c.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
+    c.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
     c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-AIO-API-Key')
     c.header('Access-Control-Max-Age', '86400')
     return c.body(null, 204)
@@ -191,6 +192,7 @@ app.route('/v1/skills', skills)
 app.route('/v1', tools)
 // Run control, usage budget and the audit/undo console share one router.
 app.route('/v1', runtime)
+app.route('/v1', models)
 
 // Opt-in diagnostics for end-to-end tests (never exposed in production).
 if (process.env.MUSE_TEST_ENDPOINTS === '1') {

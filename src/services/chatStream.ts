@@ -23,6 +23,11 @@ import { recordTrace } from './skillCrystallizer.js';
 import { retrieveMemory } from './memoryRetriever.js';
 import { buildProfileAskHint, buildProfileSummary } from './userProfile.js';
 import { deliverToUser } from '../ws/deviceHub.js';
+import {
+  buildThinkingProviderOptions,
+  getCloudModelsState,
+  type ThinkingLevel,
+} from './modelConfig.js';
 
 /**
  * Pushes a notification-safe summary when a turn finishes.
@@ -652,6 +657,15 @@ class MessageAssembler {
       return;
     }
     if (chunk.type === 'text-start') return;
+    if (chunk.type === 'data-reasoning' && typeof chunk.id === 'string') {
+      const idx = this.parts.findIndex(
+        (part) => part.type === 'data-reasoning' && part.id === chunk.id,
+      );
+      if (idx >= 0) {
+        this.parts[idx] = chunk;
+        return;
+      }
+    }
     this.parts.push(chunk);
   }
 
@@ -807,6 +821,11 @@ export async function chatStreamHandler(c: Context) {
     threadId?: string;
     resourceId?: string;
     messageId?: string;
+    modelOverride?: {
+      mode?: 'auto' | 'manual';
+      modelId?: string | null;
+      thinkingLevel?: ThinkingLevel;
+    };
   }>();
 
   const rawPrompt = body.message?.trim() || extractPrompt(body.messages);
@@ -835,6 +854,25 @@ export async function chatStreamHandler(c: Context) {
   // Classify before registering the run: the tier decides the step/timeout/token
   // budget, so a greeting must not inherit the heavy allowance and vice versa.
   const route = await routeIntent(prompt);
+  const modelsState = await getCloudModelsState().catch(() => null);
+  const basePref = modelsState?.preference ?? {
+    mode: 'auto' as const,
+    modelId: null,
+    thinkingLevel: 'medium' as ThinkingLevel,
+  };
+  const override = body.modelOverride;
+  const effectiveMode =
+    override?.mode === 'manual' && override.modelId
+      ? 'manual'
+      : override?.mode === 'auto'
+        ? 'auto'
+        : basePref.mode;
+  const effectiveModelId =
+    effectiveMode === 'manual'
+      ? (override?.modelId?.trim() || basePref.modelId || null)
+      : null;
+  const effectiveThinkingLevel: ThinkingLevel =
+    override?.thinkingLevel ?? basePref.thinkingLevel;
 
   // Budgeted, cancellable run: the phone's stop button and the token ceiling
   // both go through this AbortController.
@@ -1017,11 +1055,31 @@ export async function chatStreamHandler(c: Context) {
 
         const loadedImages = await imagePartsPromise;
         const modelInput = buildModelInput(prompt, loadedImages);
+        const manualModelEntry = effectiveModelId
+          ? modelsState?.models.find((m) => m.id === effectiveModelId)
+          : undefined;
+        const selectedModel =
+          loadedImages.length > 0
+            ? manualModelEntry?.supportsVision
+              ? manualModelEntry.id
+              : visionModel
+            : effectiveMode === 'manual' && effectiveModelId
+              ? effectiveModelId
+              : route.model;
+        const selectedModelEntry = modelsState?.models.find((m) => m.id === selectedModel);
+        const supportsThinking = selectedModelEntry?.supportsThinking ?? true;
+        const providerOptions = buildThinkingProviderOptions(
+          selectedModel,
+          effectiveThinkingLevel,
+          supportsThinking,
+        );
+
         const result = await agent.stream(modelInput as never, {
           memory: { thread: threadId, resource: resourceId },
           requestContext,
           maxSteps: limits.maxSteps,
-          model: loadedImages.length > 0 ? visionModel : route.model,
+          model: selectedModel,
+          ...(providerOptions ? { providerOptions } : {}),
           abortSignal: run.controller.signal,
           // Guarantee the final step — or any step after a loop-guard block —
           // cannot invoke another tool and must produce natural prose.
@@ -1127,6 +1185,40 @@ export async function chatStreamHandler(c: Context) {
           },
         } as never);
 
+        const reasoningId = `rsn-${Date.now()}`;
+        let reasoningText = '';
+        let reasoningStartedAt = 0;
+        let reasoningFinalized = false;
+        let lastReasoningEmitAt = 0;
+
+        const emitReasoningSnapshot = (status: 'thinking' | 'done', persistSnapshot: boolean) => {
+          if (!reasoningText.trim()) return;
+          const durationMs =
+            reasoningStartedAt > 0 ? Math.max(100, Date.now() - reasoningStartedAt) : undefined;
+          const part: Record<string, unknown> = {
+            type: 'data-reasoning',
+            id: reasoningId,
+            data: {
+              reasoningId,
+              text: reasoningText,
+              status,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+            },
+          };
+          if (streamOpen) {
+            try {
+              writer.write(part as never);
+            } catch (writeError) {
+              streamOpen = false;
+              console.warn('[chatStream] SSE client gone; finishing server-side', writeError);
+            }
+          }
+          assembler.push(part);
+          if (persistSnapshot) {
+            persistChunk(part);
+          }
+        };
+
         for await (const chunk of result.fullStream as AsyncIterable<MastraChunk>) {
           // Usage + tool outcome accounting happens on the raw stream so the
           // numbers match what the provider actually billed.
@@ -1146,6 +1238,40 @@ export async function chatStreamHandler(c: Context) {
               { cumulative: usage.isCumulative },
             );
             if (budget.exceeded) abortReason = 'TOKEN_BUDGET_EXCEEDED';
+          }
+
+          if (chunk.type === 'reasoning-start') {
+            if (!reasoningStartedAt) reasoningStartedAt = Date.now();
+            setChatTaskPhase('thinking', '深度思考中…');
+            continue;
+          }
+          if (chunk.type === 'reasoning-delta') {
+            if (!reasoningStartedAt) reasoningStartedAt = Date.now();
+            const delta =
+              (chunk.payload?.text as string | undefined) ??
+              (chunk.payload?.delta as string | undefined) ??
+              // Raw AI SDK chunks carry the token in `delta`; Mastra wraps it
+              // in `payload.text`. Keep both so a provider upgrade does not
+              // silently empty the thinking pill.
+              (typeof chunk.delta === 'string' ? chunk.delta : undefined) ??
+              chunk.textDelta;
+            if (delta) {
+              reasoningText += delta;
+              reasoningFinalized = false;
+              const now = Date.now();
+              if (now - lastReasoningEmitAt >= 120) {
+                lastReasoningEmitAt = now;
+                emitReasoningSnapshot('thinking', false);
+              }
+            }
+            continue;
+          }
+          if (chunk.type === 'reasoning-end') {
+            if (reasoningText.trim() && !reasoningFinalized) {
+              reasoningFinalized = true;
+              emitReasoningSnapshot('done', true);
+            }
+            continue;
           }
 
           if (chunk.type === 'tool-call') {
@@ -1233,6 +1359,10 @@ export async function chatStreamHandler(c: Context) {
             assembler.push(part);
 
             if (part.type === 'text-delta') {
+              if (reasoningText.trim() && !reasoningFinalized) {
+                reasoningFinalized = true;
+                emitReasoningSnapshot('done', true);
+              }
               const deltaText = String(part.delta ?? '');
               if (deltaText.replace(/\[emotion:\d+\]/g, '').trim()) {
                 hasProseAfterLastTool = true;
@@ -1264,6 +1394,11 @@ export async function chatStreamHandler(c: Context) {
               persistChunk(part);
             }
           }
+        }
+
+        if (reasoningText.trim() && !reasoningFinalized) {
+          reasoningFinalized = true;
+          emitReasoningSnapshot('done', true);
         }
 
         // Guaranteed post-tool prose synthesis: if the agent ended with zero text

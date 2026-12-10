@@ -70,6 +70,24 @@ export const userSettings = sqliteTable('user_settings', {
     .default({}),
   shadowMode: integer('shadow_mode', { mode: 'boolean' }).notNull().default(false),
   dailyBudgetCny: real('daily_budget_cny'),
+  modelPreference: text('model_preference_json', { mode: 'json' }).$type<{
+    mode: 'auto' | 'manual';
+    modelId: string | null;
+    thinkingLevel: 'off' | 'low' | 'medium' | 'high';
+  }>(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const cloudModels = sqliteTable('cloud_models', {
+  id: text('id').primaryKey(),
+  label: text('label').notNull(),
+  description: text('description').notNull().default(''),
+  tier: text('tier').notNull().default('standard'),
+  supportsThinking: integer('supports_thinking', { mode: 'boolean' }).notNull().default(true),
+  supportsVision: integer('supports_vision', { mode: 'boolean' }).notNull().default(false),
+  costHint: text('cost_hint').notNull().default(''),
+  isPreset: integer('is_preset', { mode: 'boolean' }).notNull().default(false),
+  hidden: integer('hidden', { mode: 'boolean' }).notNull().default(false),
   updatedAt: text('updated_at').notNull(),
 });
 

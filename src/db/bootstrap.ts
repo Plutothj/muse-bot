@@ -58,6 +58,19 @@ const statements: string[] = [
     proactivity TEXT NOT NULL DEFAULT 'balanced',
     quiet_hours_json TEXT NOT NULL,
     connectors_json TEXT DEFAULT '{}',
+    model_preference_json TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS cloud_models (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT 'standard',
+    supports_thinking INTEGER NOT NULL DEFAULT 1,
+    supports_vision INTEGER NOT NULL DEFAULT 0,
+    cost_hint TEXT NOT NULL DEFAULT '',
+    is_preset INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   )`,
 
@@ -367,6 +380,7 @@ async function run(): Promise<void> {
   await ensureColumn('user_settings', 'connectors_json', "TEXT DEFAULT '{}'");
   await ensureColumn('user_settings', 'shadow_mode', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('user_settings', 'daily_budget_cny', 'REAL');
+  await ensureColumn('user_settings', 'model_preference_json', 'TEXT');
   // Independent proactive brain spend & draft-approval caps + deferred TTLs.
   await ensureColumn('daily_token_usage', 'proactive_cost_cny', 'REAL DEFAULT 0');
   await ensureColumn('proactive_daily_budget', 'proactive_draft_approvals', 'INTEGER DEFAULT 0');
