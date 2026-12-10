@@ -439,6 +439,7 @@ const TOOL_LABELS: Record<string, string> = {
   'device.read_call_log': '读取通话记录',
   'device.list_installed_apps': '读取应用列表',
   'device.read_recent_screenshot': '识别最近截图',
+  'device.read_clipboard': '读取剪贴板',
   'device.android_phone_use': '操作手机界面',
   'device.android_permission_status': '检查权限状态',
 };

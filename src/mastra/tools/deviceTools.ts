@@ -39,6 +39,7 @@ const DEVICE_TOOLS = [
   'device.read_call_log',
   'device.list_installed_apps',
   'device.read_recent_screenshot',
+  'device.read_clipboard',
   'device.read_ui_tree',
   'device.android_phone_use',
   'device.android_permission_status',
@@ -113,6 +114,7 @@ const deviceToolSchema = z.object({
         ' device.read_call_log: { limit?, type?: "missed" | "all" }（未接来电默认 type=missed；只读，不需要 approvalId）；' +
         ' device.list_installed_apps: { query? }（返回可启动应用的名称与包名，用于精准打开目标 App）；' +
         ' device.read_recent_screenshot: {}（读取最新一张截图并在本机 OCR，返回识别文字，不生成 approvalId）；' +
+        ' device.read_clipboard: {}（读取当前剪贴板文本预览；Muse 在前台时可以读取，用户主动询问剪贴板内容时直接调用，不生成 approvalId；验证码/密码类内容会被原生层拒绝）；' +
         ' device.read_ui_tree: {}（读取手机当前前台界面的压缩控件树，返回 nodeId/text/bounds/clickable/editable，操作屏幕前先调用）；' +
         ' device.android_phone_use: { actions: [{ action: "open_app"|"click_node"|"tap"|"type_text"|"global"|"swipe"|"wait"|"request_human_takeover"|"done", packageName?, nodeId?, x?, y?, text?, key?: "BACK"|"HOME"|"RECENTS", startX?, startY?, endX?, endY?, durationMs? }] }（先 read_ui_tree 再逐小步执行，执行后会返回最新屏幕节点）；' +
         ' device.location_diagnostics: {}（定位失败时先调用：返回权限、总开关、GPS/网络可用性、最后缓存年龄与本次读取结果）',
