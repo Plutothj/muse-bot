@@ -326,9 +326,14 @@ export const publishFeed = createTool({
     summaryBullets: z.array(z.string()).min(1),
   }),
   outputSchema: z.object({ feedId: z.string() }),
-  execute: async (input) => {
+  execute: async (input, context) => {
     const feedId = `feed-${crypto.randomUUID()}`;
     await upsertFeed({ id: feedId, ...input });
+    const ctx = context as { requestContext?: { get?: (key: string) => unknown } } | undefined;
+    const onFeedPublished = ctx?.requestContext?.get?.('onFeedPublished');
+    if (typeof onFeedPublished === 'function') {
+      (onFeedPublished as (id: string) => void)(feedId);
+    }
     return { feedId };
   },
 });
@@ -376,7 +381,7 @@ export const dispatchParallelPlan = createTool({
 export const proposeUserWorkflow = createTool({
   id: 'propose_user_workflow',
   description:
-    'Propose a user-authored automation from a natural-language instruction (e.g. "every morning at 8 check bills and weather"). Returns a preview card; the automation only starts after the user enables it.',
+    'Propose a user-authored automation from a natural-language instruction (e.g. "every morning at 8 check bills and weather"). Returns a preview card; the automation only starts after the user enables it. When outputSurface is "feed", the runner automatically formats and publishes the final output to Feed, so no separate "publish to Feed" step is required.',
   inputSchema: z.object({
     name: z.string(),
     description: z.string(),

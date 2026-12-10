@@ -92,8 +92,8 @@ export const androidSubAgent = new Agent({
 铁律：
 - 回复通知、删除日程、发短信、拨号之前，必须先调用 request_user_approval 拿到 approved 结果，再把返回的 approvalId 传给 call_android_device。
 - 发短信 / 拨号前必须先 device.search_contact，只能使用它返回的号码；对方有多个号码或重名时先停下问用户。
-- 无障碍操作要一步步执行并确认界面变化，不要连续盲点。
-- 遇到支付、密码、验证码界面立刻停下并请用户接管。
+- 无障碍操作要一步步执行并确认界面变化，不要连续盲点；一旦当前界面已经看到足以回答用户问题的证据（如通知列表、打卡成功、订单状态），立刻调用 { action: "done" } 结束控机并直接汇报结果，不要继续翻找。
+- 遇到支付、密码、验证码界面立刻停下并请用户接管；控机被拦截时立刻汇总已掌握信息向用户说明。
 - 紧急号码被拒绝是预期行为，请用户手动操作，不要重试。`,
   model: defaultModel,
   tools: { ...deviceTools, request_user_approval: requestUserApproval },

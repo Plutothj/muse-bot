@@ -3,12 +3,19 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getWorkflow: vi.fn(), recordWorkflowRun: vi.fn(), bumpWorkflowOutcome: vi.fn(),
   findSuspendedRunByApproval: vi.fn(), getWorkflowRun: vi.fn(), clearRunApproval: vi.fn(),
-  upsertFeed: vi.fn(), createMessage: vi.fn(), push: vi.fn(), begin: vi.fn(), end: vi.fn(),
-  start: vi.fn(), resume: vi.fn(), cancel: vi.fn(), createRun: vi.fn(),
+  upsertFeed: vi.fn(), getFeedById: vi.fn(), createMessage: vi.fn(), push: vi.fn(), begin: vi.fn(), end: vi.fn(),
+  start: vi.fn(), resume: vi.fn(), cancel: vi.fn(), createRun: vi.fn(), deliverToUser: vi.fn(),
+  formatGenerate: vi.fn(),
+}));
+vi.mock('@mastra/core/agent', () => ({
+  Agent: class {
+    generate = mocks.formatGenerate;
+  },
 }));
 vi.mock('../../src/storage/workflows.js', () => ({ ...mocks, createWorkflow: vi.fn(), listWorkflowRuns: vi.fn(), listWorkflows: vi.fn(), setWorkflowEnabled: vi.fn() }));
-vi.mock('../../src/storage/spaces.js', () => ({ upsertFeed: mocks.upsertFeed, createMessage: mocks.createMessage }));
-vi.mock('../../src/services/serverPush.js', () => ({ pushToClients: mocks.push }));
+vi.mock('../../src/storage/spaces.js', () => ({ upsertFeed: mocks.upsertFeed, getFeedById: mocks.getFeedById, createMessage: mocks.createMessage }));
+vi.mock('../../src/services/serverPush.js', () => ({ pushToClients: mocks.push, setServerPusher: vi.fn() }));
+vi.mock('../../src/ws/deviceHub.js', () => ({ deliverToUser: mocks.deliverToUser }));
 vi.mock('../../src/services/agentStatus.js', () => ({ beginBackgroundTask: mocks.begin, endBackgroundTask: mocks.end }));
 vi.mock('../../src/mastra/workflows/user-automation-workflow.js', () => ({ AUTOMATION_WORKFLOW_NAME: 'userAutomationWorkflow' }));
 vi.mock('../../src/mastra/index.js', () => ({ mastra: { getWorkflow: () => ({ createRun: mocks.createRun }) } }));
@@ -29,6 +36,9 @@ beforeEach(() => {
   mocks.recordWorkflowRun.mockResolvedValue(undefined);
   mocks.bumpWorkflowOutcome.mockResolvedValue({ disabled: false, consecutiveFailures: 0 });
   mocks.upsertFeed.mockResolvedValue(undefined);
+  mocks.getFeedById.mockResolvedValue(null);
+  mocks.deliverToUser.mockResolvedValue(undefined);
+  mocks.formatGenerate.mockResolvedValue({ object: undefined });
   mocks.createMessage.mockResolvedValue({ createdAt: '2026-12-09T08:00:00Z' });
   mocks.cancel.mockResolvedValue(undefined);
   mocks.createRun.mockResolvedValue({ start: mocks.start, resume: mocks.resume, cancel: mocks.cancel });
@@ -85,9 +95,27 @@ describe('workflow acceptance, output and lifecycle', () => {
     const result = await runWorkflow({ workflowId: workflow.id });
     expect(result.status).toBe('success');
     expect(mocks.createMessage).toHaveBeenCalledWith(expect.objectContaining({ id: result.outputRef, threadId: 'main', role: 'assistant', status: 'done' }));
-    const messageCall = mocks.createMessage.mock.invocationCallOrder[0];
-    const broadcastIndex = mocks.push.mock.calls.findIndex(([event]) => event.type === 'thread_message');
-    expect(messageCall).toBeLessThan(mocks.push.mock.invocationCallOrder[broadcastIndex]);
+    expect(mocks.deliverToUser).toHaveBeenCalledOnce();
+  });
+
+  it('reuses publishedFeedId without creating a duplicate raw-outputs feed edition', async () => {
+    mocks.start.mockResolvedValue({
+      status: 'success',
+      result: { outputs: ['第 3 步完成，简报已发布到 Feed'], publishedFeedId: 'feed-clean-1' },
+    });
+    mocks.getFeedById.mockResolvedValue({
+      id: 'feed-clean-1',
+      title: '每日 Agent 资讯简报',
+      editionLabel: '早安简报',
+      summaryBullets: ['1. Google Gemini 企业智能体全球上线'],
+      isRead: false,
+      createdAt: '2026-12-10T01:00:00Z',
+    });
+    const result = await runWorkflow({ workflowId: workflow.id, runId: 'run-dedup-feed' });
+    expect(result.status).toBe('success');
+    expect(result.outputRef).toBe('feed-clean-1');
+    expect(mocks.upsertFeed).not.toHaveBeenCalled();
+    expect(mocks.deliverToUser).toHaveBeenCalledOnce();
   });
 
   it('retains approval linkage when the engine exposes suspended as string ids', async () => {

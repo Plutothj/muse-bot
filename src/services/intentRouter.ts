@@ -37,7 +37,7 @@ const TIER_MODEL: Record<RunTier, string> = {
   fast: fastModel,
   standard: defaultModel,
   heavy: heavyModel,
-  android: fastModel,
+  android: defaultModel,
 };
 
 type RouterAgent = {

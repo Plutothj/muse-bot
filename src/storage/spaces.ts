@@ -609,6 +609,15 @@ export async function upsertFeed(input: {
   };
 }
 
+export async function getFeedById(id: string): Promise<FeedRecord | null> {
+  const rows = await db
+    .select()
+    .from(feedEditions)
+    .where(eq(feedEditions.id, id))
+    .limit(1);
+  return rows[0] ? toFeed(rows[0]) : null;
+}
+
 export async function listFeed(limit = 30): Promise<FeedRecord[]> {
   const rows = await db
     .select()

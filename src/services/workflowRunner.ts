@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { Agent } from '@mastra/core/agent';
+import { RequestContext } from '@mastra/core/request-context';
+import { z } from 'zod';
+
+import { defaultModel } from '../mastra/config.js';
 
 import {
   bumpWorkflowOutcome,
@@ -23,7 +28,7 @@ import type {
 import { pushToClients } from './serverPush.js';
 import { deliverToUser } from '../ws/deviceHub.js';
 import { beginBackgroundTask, endBackgroundTask } from './agentStatus.js';
-import { createMessage, upsertFeed } from '../storage/spaces.js';
+import { createMessage, getFeedById, upsertFeed } from '../storage/spaces.js';
 import { eq } from 'drizzle-orm';
 
 import { db } from '../db/index.js';
@@ -148,6 +153,7 @@ async function runWorkflowSequential(
       };
       const agent = mastra.getAgent('museAgent');
       const outputs: string[] = [];
+      let publishedFeedId: string | undefined;
       for (const step of workflow.steps) {
         logs.push({
           at: new Date().toISOString(),
@@ -156,16 +162,25 @@ async function runWorkflowSequential(
           level: 'info',
         });
         active.controller.signal.throwIfAborted();
+        const requestContext = new RequestContext();
+        requestContext.set('onFeedPublished', (feedId: string) => {
+          if (feedId) publishedFeedId = feedId;
+        });
         const result = await agent.generate(
-          `你正在执行用户自定义自动化「${workflow.name}」的步骤：${step.label}。${step.prompt ?? ''}`,
-          { memory: { thread: `workflow-${workflow.id}`, resource: 'owner' }, maxSteps: 16, abortSignal: active.controller.signal } as never,
+          `你正在执行用户自定义自动化「${workflow.name}」的步骤：${step.label}。${step.prompt ?? ''}。只输出最终事实结果，不要输出步骤执行过程旁白。`,
+          {
+            memory: { thread: `workflow-${workflow.id}-${runId}`, resource: 'owner' },
+            requestContext,
+            maxSteps: 16,
+            abortSignal: active.controller.signal,
+          } as never,
         );
         const text = String(result.text ?? '').trim();
         if (text) outputs.push(text);
       }
 
       active.controller.signal.throwIfAborted();
-      const outputRef = await publishOutput(workflow, outputs);
+      const outputRef = await publishOutput(workflow, outputs, { publishedFeedId });
       logs.push({ at: new Date().toISOString(), message: `完成，输出：${outputRef}`, level: 'info' });
       const finishedAt = new Date().toISOString();
       await recordWorkflowRun({
@@ -333,8 +348,8 @@ async function settleRun(input: {
     });
   }
 
-  const outputs = collectOutputs(result);
-  const outputRef = await publishOutput(workflow, outputs);
+  const { outputs, publishedFeedId } = collectRunOutcome(result);
+  const outputRef = await publishOutput(workflow, outputs, { publishedFeedId });
   logs.push({ at: new Date().toISOString(), message: `完成，输出：${outputRef}`, level: 'info' });
 
   const finishedAt = new Date().toISOString();
@@ -489,24 +504,156 @@ type EngineResult = {
   result?: unknown;
 };
 
-/** Pulls the collected summaries out of the finished loop state. */
-function collectOutputs(result: EngineResult): string[] {
-  const raw = result.result as { outputs?: unknown } | undefined;
+/** Pulls the collected summaries and optional already-published feed id out of the finished loop state. */
+function collectRunOutcome(result: EngineResult): { outputs: string[]; publishedFeedId?: string } {
+  const raw = result.result as { outputs?: unknown; publishedFeedId?: unknown } | undefined;
   const outputs = Array.isArray(raw?.outputs) ? raw!.outputs : [];
-  return outputs.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  const publishedFeedId =
+    typeof raw?.publishedFeedId === 'string' && raw.publishedFeedId.trim()
+      ? raw.publishedFeedId.trim()
+      : undefined;
+  return {
+    outputs: outputs.map((entry) => String(entry ?? '').trim()).filter(Boolean),
+    publishedFeedId,
+  };
+}
+
+const PROCESS_META_LINE =
+  /^(?:第\s*\d+\s*步(?:完成|开始)|我来检索|检索完成|筛选完成|已过滤|以下为|以下是|简报已发布|Feed\s*ID[:：]|本轮检索|注[:：]\s*因\s*Feed|标题[:：]|内容[:：]|篇幅[:：])/i;
+
+/** Deterministic fallback that strips step-by-step agent narration before publishing to Feed. */
+export function sanitizeBriefingBullets(rawBullets: string[]): string[] {
+  const cleaned: string[] = [];
+  for (const block of rawBullets) {
+    const lines = block
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !PROCESS_META_LINE.test(line.replace(/^[•\-*]\s*/, '')));
+    const joined = lines.join('\n').trim();
+    if (joined) cleaned.push(joined);
+  }
+  return cleaned;
+}
+
+const briefingFormatterOutputSchema = z.object({
+  title: z.string().optional(),
+  summaryBullets: z.array(z.string()).min(1).max(12),
+});
+
+const briefingFormatterAgent = new Agent({
+  id: 'muse-workflow-briefing-formatter',
+  name: 'Muse Workflow Briefing Formatter',
+  description: 'Distills multi-step automation outputs into clean reader-facing Feed briefing bullets.',
+  instructions: `你是 Muse 的简报主编。你的任务是把自动化工作流各步骤产出的原始素材，提炼成直接给用户阅读的干净 Feed 简报。
+铁律：
+1. 彻底剔除所有内部执行过程和元叙述（例如“我来检索…”、“检索完成”、“筛选完成”、“已过滤营销通稿”、“第 3 步完成，简报已发布到 Feed”、“Feed ID: ...”、“因 Feed 读取接口限制…”等）。
+2. 只保留真正给读者看的资讯要点、事实结论和来源链接（Markdown 格式）。
+3. 每条 bullet 代表 1 条独立资讯或 1 个精炼分节，3–10 条为宜，条理清晰、可读性强，严禁重复相同条目。
+4. 绝不编造原始素材里没有的事实或链接。`,
+  model: defaultModel,
+});
+
+async function formatFeedBriefing(
+  workflowName: string,
+  outputs: string[],
+): Promise<{ title: string; summaryBullets: string[] }> {
+  const rawMaterial = outputs
+    .map((entry, idx) => `--- 素材 ${idx + 1} ---\n${entry}`)
+    .join('\n\n')
+    .slice(0, 12_000);
+
+  try {
+    const response = await briefingFormatterAgent.generate(
+      `简报名称：${workflowName}\n\n请从以下工作流运行素材中提炼出干净的读者版简报要点：\n\n${rawMaterial}`,
+      {
+        structuredOutput: { schema: briefingFormatterOutputSchema },
+      } as never,
+    );
+    const parsed = response.object as z.infer<typeof briefingFormatterOutputSchema> | undefined;
+    if (parsed && Array.isArray(parsed.summaryBullets) && parsed.summaryBullets.length > 0) {
+      const sanitized = sanitizeBriefingBullets(parsed.summaryBullets);
+      if (sanitized.length > 0) {
+        return {
+          title: parsed.title?.trim() || workflowName,
+          summaryBullets: sanitized,
+        };
+      }
+    }
+  } catch (error) {
+    console.warn('[workflow] briefing formatter failed, falling back to sanitizer', error);
+  }
+
+  const fallbackBullets = sanitizeBriefingBullets(outputs);
+  return {
+    title: workflowName,
+    summaryBullets: fallbackBullets.length > 0 ? fallbackBullets : outputs.slice(-1),
+  };
 }
 
 /** Writes the run's result to whichever surface the workflow chose. */
-async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promise<string> {
-  if (outputs.length === 0) throw new Error('自动化没有生成可发布的结果，请检查步骤配置');
+async function publishOutput(
+  workflow: WorkflowRecord,
+  outputs: string[],
+  options: { publishedFeedId?: string } = {},
+): Promise<string> {
+  if (outputs.length === 0 && !options.publishedFeedId) {
+    throw new Error('自动化没有生成可发布的结果，请检查步骤配置');
+  }
   const summary = outputs.join('\n\n');
 
   if (workflow.outputSurface === 'feed') {
+    if (options.publishedFeedId) {
+      const existing = await getFeedById(options.publishedFeedId).catch(() => null);
+      if (existing && existing.summaryBullets.length > 0) {
+        const sanitized = sanitizeBriefingBullets(existing.summaryBullets);
+        const bullets = sanitized.length > 0 ? sanitized : existing.summaryBullets;
+        if (sanitized.length > 0 && sanitized.length !== existing.summaryBullets.length) {
+          await upsertFeed({
+            id: existing.id,
+            title: existing.title,
+            editionLabel: existing.editionLabel,
+            summaryBullets: bullets,
+            isRead: existing.isRead,
+            createdAt: existing.createdAt,
+          });
+        }
+        const preview = bullets.join(' · ').replace(/\s+/g, ' ').slice(0, 140);
+        await deliverToUser(
+          {
+            type: 'thread_message',
+            threadId: 'main',
+            messageId: existing.id,
+            parts: [
+              {
+                type: 'data-feed-updated',
+                data: {
+                  feedId: existing.id,
+                  kind: 'workflow_feed',
+                  title: existing.title,
+                  body: preview,
+                  notify: true,
+                },
+              },
+            ],
+            createdAt: new Date().toISOString(),
+          },
+          {
+            title: `${existing.title} 已生成`,
+            body: preview,
+            data: { kind: 'briefing', feedId: existing.id },
+            identifier: `briefing-${existing.id}`,
+          },
+        );
+        return existing.id;
+      }
+    }
+
     const id = `feed-${randomUUID()}`;
-    const summaryBullets = outputs.map((text) => text.trim()).filter(Boolean);
+    const formatted = await formatFeedBriefing(workflow.name, outputs);
+    const summaryBullets = formatted.summaryBullets;
     await upsertFeed({
       id,
-      title: workflow.name,
+      title: formatted.title,
       editionLabel: new Date().toLocaleString('zh-CN', {
         month: 'numeric',
         day: 'numeric',
@@ -527,7 +674,7 @@ async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promi
             data: {
               feedId: id,
               kind: 'workflow_feed',
-              title: workflow.name,
+              title: formatted.title,
               body: preview,
               notify: true,
             },
@@ -536,7 +683,7 @@ async function publishOutput(workflow: WorkflowRecord, outputs: string[]): Promi
         createdAt: new Date().toISOString(),
       },
       {
-        title: `${workflow.name} 已生成`,
+        title: `${formatted.title} 已生成`,
         body: preview,
         data: { kind: 'briefing', feedId: id },
         identifier: `briefing-${id}`,

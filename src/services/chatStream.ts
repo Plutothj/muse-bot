@@ -541,13 +541,21 @@ export function translateChunk(
     case 'text-end':
       break;
 
+    case 'tool-execution-start':
     case 'tool-call': {
       const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
-      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+      const effectiveCallId = toolCallId || `${rawToolName}-${textId}`;
+      const meta = resolveToolMeta(rawToolName, chunk.payload, effectiveCallId, toolMetaCache);
       out.push({
         type: 'data-tool-progress',
-        data: { toolCallId, toolName: meta.toolName, label: meta.label, status: 'running' },
+        id: effectiveCallId,
+        data: {
+          toolCallId: effectiveCallId,
+          toolName: meta.toolName,
+          label: meta.label,
+          status: 'running',
+        },
       });
       break;
     }
@@ -555,13 +563,20 @@ export function translateChunk(
     case 'tool-result': {
       const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
-      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+      const effectiveCallId = toolCallId || `${rawToolName}-${textId}`;
+      const meta = resolveToolMeta(rawToolName, chunk.payload, effectiveCallId, toolMetaCache);
       const result = (chunk.payload?.result ?? chunk.payload?.output) as
         | Record<string, unknown>
         | undefined;
       out.push({
         type: 'data-tool-progress',
-        data: { toolCallId, toolName: meta.toolName, label: meta.label, status: 'done' },
+        id: effectiveCallId,
+        data: {
+          toolCallId: effectiveCallId,
+          toolName: meta.toolName,
+          label: meta.label,
+          status: 'done',
+        },
       });
 
       const surface = result?.__uiSurface;
@@ -585,12 +600,14 @@ export function translateChunk(
     case 'tool-output-denied': {
       const rawToolName = String(chunk.payload?.toolName ?? 'tool');
       const toolCallId = String(chunk.payload?.toolCallId ?? '');
-      const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
+      const effectiveCallId = toolCallId || `${rawToolName}-${textId}`;
+      const meta = resolveToolMeta(rawToolName, chunk.payload, effectiveCallId, toolMetaCache);
       const error = chunk.payload?.error;
       out.push({
         type: 'data-tool-progress',
+        id: effectiveCallId,
         data: {
-          toolCallId,
+          toolCallId: effectiveCallId,
           toolName: meta.toolName,
           label: meta.label,
           status: 'error',
@@ -697,6 +714,22 @@ function summarizeToolPayload(raw: unknown): string {
       return `已生成卡片(${obj.__uiSurface})${title ? `：${title}` : ''}`;
     }
     if (typeof obj.message === 'string' && obj.message.trim()) {
+      const dataObj =
+        obj.data !== undefined && obj.data !== null && typeof obj.data === 'object'
+          ? (obj.data as Record<string, unknown>)
+          : null;
+      const screen =
+        (dataObj?.afterScreen as Record<string, unknown> | undefined) ??
+        (Array.isArray(dataObj?.nodes) ? dataObj : undefined);
+      if (screen && Array.isArray(screen.nodes)) {
+        const pkg = typeof screen.packageName === 'string' ? screen.packageName : '';
+        const texts = (screen.nodes as Array<Record<string, unknown>>)
+          .map((n) => (typeof n?.text === 'string' ? n.text.trim() : ''))
+          .filter(Boolean)
+          .slice(0, 35)
+          .join(' | ');
+        return `${obj.message.trim()} | 前台=${pkg} | 屏幕可见文字: ${texts}`.slice(0, 1200);
+      }
       const extra =
         obj.data !== undefined && obj.data !== null
           ? ` | ${JSON.stringify(obj.data).slice(0, 420)}`
@@ -961,6 +994,9 @@ export async function chatStreamHandler(c: Context) {
         const toolOutcomes: ToolOutcome[] = [];
         let emittedWaitingCard = false;
         let forceFinalProse = false;
+        let guardBlockedOnce = false;
+        let androidStallReason: string | null = null;
+        let hasProseAfterLastTool = false;
         let hasStreamError = false;
 
         const emitTextDelta = (delta: string) => {
@@ -1047,10 +1083,31 @@ export async function chatStreamHandler(c: Context) {
             iteration: number;
             toolCalls: Array<{ name: string; args: Record<string, unknown> }>;
           }) => {
+            if (androidStallReason) {
+              const reason = androidStallReason;
+              androidStallReason = null;
+              if (!guardBlockedOnce) {
+                guardBlockedOnce = true;
+                forceFinalProse = true;
+                return {
+                  continue: true,
+                  feedback: `${reason}\n请立即停止继续操作手机，直接用中文向用户汇报你目前已经看到的内容和结果。`,
+                };
+              }
+              return { continue: false };
+            }
+
             for (const call of toolCalls) {
               const verdict = loopGuard.beforeToolCall(call.name, call.args);
               if (verdict.blocked) {
                 forceFinalProse = true;
+                if (!guardBlockedOnce) {
+                  guardBlockedOnce = true;
+                  return {
+                    continue: true,
+                    feedback: `${verdict.reason}\n请不要再调用任何工具，立即根据你目前已经看到的内容直接用中文向用户汇报结论；如果任务未完成再简要说明卡点。`,
+                  };
+                }
                 return { continue: false, feedback: verdict.reason };
               }
             }
@@ -1091,17 +1148,42 @@ export async function chatStreamHandler(c: Context) {
             if (budget.exceeded) abortReason = 'TOKEN_BUDGET_EXCEEDED';
           }
 
+          if (chunk.type === 'tool-call') {
+            hasProseAfterLastTool = false;
+          }
+
           if (chunk.type === 'tool-result') {
+            hasProseAfterLastTool = false;
             const rawToolName = String(chunk.payload?.toolName ?? 'tool');
             const toolCallId = String(chunk.payload?.toolCallId ?? '');
             const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
             const rawResult = chunk.payload?.result ?? chunk.payload?.output;
             toolSequence.push(meta.toolName);
-            loopGuard.recordToolResult(rawToolName, true);
             const ok =
               typeof rawResult === 'object' && rawResult !== null && 'ok' in rawResult
                 ? Boolean((rawResult as { ok?: unknown }).ok)
                 : true;
+            const rawData =
+              typeof rawResult === 'object' && rawResult !== null && 'data' in rawResult
+                ? ((rawResult as { data?: unknown }).data as Record<string, unknown> | undefined)
+                : undefined;
+            const innerData =
+              rawData && typeof rawData.data === 'object' && rawData.data !== null
+                ? (rawData.data as Record<string, unknown>)
+                : rawData;
+            const afterScreen = innerData?.afterScreen as Record<string, unknown> | undefined;
+            const androidScreenHash =
+              meta.toolName === 'device.android_phone_use' || meta.toolName === 'device.read_ui_tree'
+                ? typeof afterScreen?.screenHash === 'string'
+                  ? afterScreen.screenHash
+                  : typeof innerData?.screenHash === 'string'
+                    ? innerData.screenHash
+                    : undefined
+                : undefined;
+            const guardOutcome = loopGuard.recordToolResult(rawToolName, ok, androidScreenHash);
+            if (guardOutcome.abortAndroid) {
+              androidStallReason = guardOutcome.reason ?? '安卓界面连续多步没有变化，已停止自动操作。';
+            }
             toolOutcomes.push({
               toolName: meta.toolName,
               label: meta.label,
@@ -1110,6 +1192,7 @@ export async function chatStreamHandler(c: Context) {
             });
           }
           if (chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
+            hasProseAfterLastTool = false;
             const rawToolName = String(chunk.payload?.toolName ?? 'tool');
             const toolCallId = String(chunk.payload?.toolCallId ?? '');
             const meta = resolveToolMeta(rawToolName, chunk.payload, toolCallId, toolMetaCache);
@@ -1150,7 +1233,11 @@ export async function chatStreamHandler(c: Context) {
             assembler.push(part);
 
             if (part.type === 'text-delta') {
-              pendingText += String(part.delta ?? '');
+              const deltaText = String(part.delta ?? '');
+              if (deltaText.replace(/\[emotion:\d+\]/g, '').trim()) {
+                hasProseAfterLastTool = true;
+              }
+              pendingText += deltaText;
               startFlushTimer();
               continue;
             }
@@ -1179,16 +1266,28 @@ export async function chatStreamHandler(c: Context) {
           }
         }
 
-        // Guaranteed post-tool prose synthesis: if the agent ran tools (or
-        // ended with zero text) without emitting a waiting interactive card,
-        // synthesize a natural Chinese reply so the user never faces silence.
+        // Guaranteed post-tool prose synthesis: if the agent ended with zero text
+        // OR emitted pre-tool transition narration ("我再按返回...") and stopped
+        // after a tool call / guard intercept without giving a final answer,
+        // synthesize a natural Chinese reply from the collected tool outcomes.
         const currentProse = assembler.currentText().replace(/\[emotion:\d+\]/g, '').trim();
-        if (!currentProse && !emittedWaitingCard && !hasStreamError && !run.controller.signal.aborted) {
+        const needsPostToolSynthesis =
+          !currentProse || (toolOutcomes.length > 0 && !hasProseAfterLastTool);
+        if (needsPostToolSynthesis && !emittedWaitingCard && !hasStreamError && !run.controller.signal.aborted) {
           console.warn(
-            `[chatStream] empty prose after ${toolOutcomes.length} tool call(s) (tier=${run.tier}); synthesizing reply`,
+            `[chatStream] missing final prose after ${toolOutcomes.length} tool call(s) (tier=${run.tier}, hadPreToolProse=${Boolean(currentProse)}); synthesizing reply`,
           );
           setChatTaskPhase('thinking', '整理回复中…');
           let recovered = false;
+          let emittedSeparator = !currentProse;
+          const emitSynthDelta = (delta: string) => {
+            if (!delta) return;
+            if (!emittedSeparator) {
+              emittedSeparator = true;
+              emitTextDelta('\n\n');
+            }
+            emitTextDelta(delta);
+          };
 
           if (toolOutcomes.length > 0) {
             try {
@@ -1200,12 +1299,15 @@ export async function chatStreamHandler(c: Context) {
                 .join('\n');
               const synthPrompt = [
                 `用户刚才说：${prompt}`,
+                currentProse ? `\n你在操作过程中已经对用户说过的前半句：${currentProse}` : '',
                 '',
-                '本轮工具执行结果：',
+                '本轮工具执行结果（含最新界面文本）：',
                 outcomesBlock,
                 profileAskHint ? `\n补充提醒：${profileAskHint}` : '',
                 '',
-                '请直接向用户输出自然、完整的中文回复，并在合适时顺手给出 1 个具体的下一步建议或追问。',
+                currentProse
+                  ? '请紧接着你刚才说的话，直接向用户输出最终结论（不要重复前半句内容），基于工具执行结果和屏幕可见文字回答问题；如果操作中途停止但屏幕已有结果，直接把结果告诉用户。'
+                  : '请直接向用户输出自然、完整的中文回复，并在合适时顺手给出 1 个具体的下一步建议或追问。',
               ].join('\n');
 
               const synthStream = await replySynthesizerAgent.stream(synthPrompt, {
@@ -1219,7 +1321,7 @@ export async function chatStreamHandler(c: Context) {
                   const delta =
                     (synthChunk.payload?.text as string | undefined) ?? synthChunk.textDelta;
                   if (delta) {
-                    emitTextDelta(delta);
+                    emitSynthDelta(delta);
                     if (delta.trim()) recovered = true;
                   }
                 }
@@ -1230,7 +1332,7 @@ export async function chatStreamHandler(c: Context) {
           }
 
           if (!recovered && !run.controller.signal.aborted) {
-            emitTextDelta(buildDeterministicPostToolFallback(toolOutcomes));
+            emitSynthDelta(buildDeterministicPostToolFallback(toolOutcomes));
           }
         }
       } catch (error) {
