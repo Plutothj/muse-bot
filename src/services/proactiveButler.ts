@@ -127,6 +127,9 @@ export async function runProactiveButlerTick(options: {
         snapshot.calendarHint?.nextEventTitle
           ? `下一场日程：${snapshot.calendarHint.nextEventTitle}（${snapshot.calendarHint.nextEventStartAt ?? ''}）`
           : '',
+        snapshot.localSignals?.userState
+          ? `端侧融合状态：${snapshot.localSignals.userState.state}（${snapshot.localSignals.userState.reason}，可打扰=${snapshot.localSignals.userState.interruptible ? '是' : '否'}）`
+          : '',
         typeof snapshot.device?.batteryLevel === 'number'
           ? `电量：${Math.round(snapshot.device.batteryLevel)}%${snapshot.device.isCharging ? '（充电中）' : ''}`
           : '',

@@ -376,9 +376,15 @@ export function formatWorldStatePrompt(world: AtomicWorldState): string {
       (ls.recentNotices?.length ||
         ls.missedCalls?.length ||
         ls.topApps?.length ||
-        ls.recentShares?.length)
+        ls.recentShares?.length ||
+        ls.userState)
     ) {
       const localLines: string[] = [];
+      if (ls.userState) {
+        localLines.push(
+          `端侧融合状态：${ls.userState.state}（${ls.userState.reason}，可打扰=${ls.userState.interruptible ? '是' : '否'}）`,
+        );
+      }
       if (ls.recentNotices?.length) {
         localLines.push('近期重要通知（已端侧脱敏，无验证码）：');
         for (const n of ls.recentNotices.slice(0, 8)) {

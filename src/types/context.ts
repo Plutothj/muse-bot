@@ -101,6 +101,22 @@ export type LiveContextSnapshot = {
     }>;
     topApps?: Array<{ app: string; minutes: number }>;
     recentShares?: Array<{ kind: string; label: string; summary: string; at: string }>;
+    /**
+     * Fused on-device user state (v2 spec 3.2). The phone keeps the raw usage
+     * and health traces; only this enum plus a short reason is shared.
+     */
+    userState?: {
+      state:
+        | 'deep_focus'
+        | 'commuting'
+        | 'mild_fatigue'
+        | 'late_night_scrolling'
+        | 'social_busy'
+        | 'idle';
+      reason: string;
+      interruptible: boolean;
+      updatedAt: string;
+    };
     updatedAt?: string;
   };
 };
