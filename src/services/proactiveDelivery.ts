@@ -6,6 +6,8 @@ import { getLiveSnapshot } from './liveContext.js';
 import { runProactiveBrain } from './proactiveBrainRunner.js';
 import { evaluateContextBlock, type ProactiveDecision } from './proactiveEngine.js';
 import { readProactivity } from './proactiveSettings.js';
+import { listFacts } from '../storage/memory.js';
+import { importantDatesFingerprint, upcomingImportantDates, stripImportantDateText } from './importantDates.js';
 import {
   claimInterruptionSlot,
   dueNotices,
@@ -104,6 +106,21 @@ export async function drainDeferredNotices(): Promise<{ delivered: number; reque
   let delivered = 0;
   let requeued = 0;
   for (const notice of due) {
+    const currentFacts = await listFacts();
+    if (notice.importantDateFingerprint) {
+      if (notice.importantDateFingerprint !== importantDatesFingerprint(upcomingImportantDates(currentFacts, now))) {
+        await removeDeferred(notice.id);
+        continue;
+      }
+    } else {
+      // Legacy date reminders have no verifiable consent/occurrence snapshot.
+      const history = await Promise.all([listFacts({ status: 'deleted' }), listFacts({ status: 'superseded' })]);
+      const text = `${notice.title}\n${notice.body}\n${notice.dedupTopic ?? ''}`;
+      if (stripImportantDateText(text, [...currentFacts, ...history.flat()]) !== text.trim()) {
+        await removeDeferred(notice.id);
+        continue;
+      }
+    }
     // Explicit brain-set expiration OR legacy stale departure check.
     if (notice.expiresAt && notice.expiresAt <= now.toISOString()) {
       await removeDeferred(notice.id);

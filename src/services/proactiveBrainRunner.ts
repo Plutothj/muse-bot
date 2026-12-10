@@ -18,6 +18,7 @@ import { deliverToUser } from '../ws/deviceHub.js';
 import {
   buildAtomicWorldState,
   formatWorldStatePrompt,
+  importantDateContextIsCurrent,
   type AtomicWorldState,
   type BrainTrigger,
 } from './atomicContextBuilder.js';
@@ -40,6 +41,7 @@ import { recordAction } from './rollbackEngine.js';
 import { pushToClients } from './serverPush.js';
 import { isProactiveBudgetPaused, recordProactiveUsage } from './tokenBudget.js';
 import { getRainOutlook } from './weather.js';
+import { importantDatesFingerprint } from './importantDates.js';
 
 /**
  * Two-stage Proactive Perception Brain runner.
@@ -599,6 +601,11 @@ async function executeBrainCore(
   const decision = refined.decision;
   totalCostCny += refined.costCny;
 
+  // User edits, opt-outs and forgetting during either model call invalidate its date evidence.
+  if (!(await importantDateContextIsCurrent(world.importantDates))) {
+    return { skipped: true, reason: 'important_dates_changed', outcome: 'skipped_stale_memory', worldSummary };
+  }
+
   const title = decision.title?.trim() || 'Muse';
   const body = decision.message?.trim() || title;
   const sourceEventType =
@@ -823,6 +830,7 @@ async function executeBrainCore(
       body,
       reason: contextBlockedReason ?? 'brain_deferred',
       dedupTopic: decision.dedupTopic,
+      importantDateFingerprint: importantDatesFingerprint(world.importantDates),
       deliverAfter: new Date(now.getTime() + 20 * 60_000),
       expiresAt,
     });

@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   applyExtraction: vi.fn(async () => ({ written: 1, forgotten: 0, episode: false })),
 }));
 vi.mock('../../src/storage/memory.js', () => ({
+  startMemorySourceTask: () => ({ startedAt: Date.now(), revision: 0 }),
   listFacts: vi.fn(async (input?: { status?: string }) => state.facts.filter((fact) => (fact.status ?? 'active') === (input?.status ?? 'active'))),
   upsertFact: vi.fn(async (input: Record<string, unknown>) => {
     const existing = state.facts.find((fact) => fact.factKey === input.factKey && (fact.status ?? 'active') === 'active');

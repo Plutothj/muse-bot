@@ -1,8 +1,10 @@
 import { Hono } from 'hono';
 import type { HonoBindings, HonoVariables } from '@mastra/hono';
+import { z } from 'zod';
 
 import {
   MEMORY_FILE_NAMES,
+  FactWriteConflict,
   deleteEpisodes,
   getFact,
   listFacts,
@@ -18,6 +20,7 @@ import { applyUserEdit, extractMemory, forgetFactById } from '../services/memory
 import { removePlaceLinkedToFact, syncMemoryFactToPlace } from '../storage/places.js';
 import { formatFactContent, humanizeFactKey } from '../services/memoryFiles.js';
 import { containsSecret } from '../services/memorySafety.js';
+import { MEMORY_CATEGORIES, memoryCategorySchema, normalizeMemoryFact, importantDatePresentation } from '../services/importantDates.js';
 import { parseMemoryArchive } from '../services/memoryImport.js';
 import { rebuildMemoryMirrors, retrieveMemory } from '../services/memoryRetriever.js';
 import {
@@ -30,18 +33,27 @@ import {
 
 const memory = new Hono<{ Bindings: HonoBindings; Variables: HonoVariables }>();
 
-const CATEGORIES: MemoryFactCategory[] = [
-  'identity',
-  'preference',
-  'relationship',
-  'habit',
-  'project',
-];
+const CATEGORIES = MEMORY_CATEGORIES;
+const factFields = {
+  content: z.string().trim().min(1).max(12000),
+  category: memoryCategorySchema,
+  visibility: z.enum(['private', 'shareable']),
+};
+const createFactSchema = z.object({
+  ...factFields,
+  category: factFields.category.optional(),
+  visibility: factFields.visibility.optional(),
+  factKey: z.string().trim().min(1).max(200),
+  sourceRef: z.string().trim().min(1).max(1000).optional(),
+}).strict();
+const patchFactSchema = z.object(factFields).partial().strict()
+  .refine((body) => Object.keys(body).length > 0, '至少提供一个修改字段');
 
 function presentFact<T extends { factKey: string; category: string; content: string }>(fact: T) {
-  const label = humanizeFactKey(fact.factKey, fact.category);
-  const displayContent = formatFactContent(fact.content, label, fact.factKey) || fact.content.trim();
-  return { ...fact, label, displayContent };
+  const date = importantDatePresentation(fact);
+  const label = date.importantDate?.title ?? humanizeFactKey(fact.factKey, date.category);
+  const displayContent = formatFactContent(fact.content, label, fact.factKey, date.category) || fact.content.trim();
+  return { ...fact, ...date, label, displayContent };
 }
 
 /** Facts grouped by category, for the visual card mode. */
@@ -50,63 +62,48 @@ memory.get('/facts', async (c) => {
   if (category && !CATEGORIES.includes(category)) {
     return c.json({ error: `category must be one of ${CATEGORIES.join(', ')}` }, 400);
   }
-  const rows = (await listFacts({ category })).filter((fact) => fact.content.trim().length > 0);
-  return c.json({ items: rows.map(presentFact), categories: CATEGORIES });
+  const rows = (await listFacts()).filter((fact) => fact.status === 'active' && fact.content.trim().length > 0).map(presentFact);
+  return c.json({ items: category ? rows.filter((fact) => fact.category === category) : rows, categories: CATEGORIES });
 });
 
 memory.post('/facts', async (c) => {
-  type FactBody = {
-    factKey?: string;
-    content?: string;
-    category?: MemoryFactCategory;
-    visibility?: 'private' | 'shareable';
-  };
-  const body = await c.req.json<FactBody>().catch(() => ({}) as FactBody);
-  if (!body.factKey || !body.content) {
-    return c.json({ error: 'factKey and content are required' }, 400);
-  }
-  // Console edits are user-confirmed (confidence 1.0) but still secret-filtered.
+  const parsed = createFactSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: '记忆字段无效', details: parsed.error.issues }, 400);
   try {
-    await applyUserEdit({
-      factKey: body.factKey,
-      content: body.content,
-      category: body.category,
-      visibility: body.visibility,
-    });
-    const label = humanizeFactKey(body.factKey, body.category);
-    await syncWorkingMemoryField(body.factKey, formatFactContent(body.content, label));
+    const fact = normalizeMemoryFact(parsed.data);
+    await applyUserEdit({ ...fact, createOnly: fact.category === 'important_date' });
+    const label = humanizeFactKey(fact.factKey, fact.category);
+    await syncWorkingMemoryField(fact.factKey, formatFactContent(fact.content, label, fact.factKey, fact.category));
+    await rebuildMemoryMirrors();
   } catch (error) {
-    return c.json({ error: error instanceof Error ? error.message : '保存失败' }, 400);
+    return c.json({ error: error instanceof Error ? error.message : '保存失败' }, error instanceof FactWriteConflict ? 409 : 400);
   }
   const rows = (await listFacts()).filter((fact) => fact.content.trim().length > 0);
   return c.json({ ok: true, items: rows.map(presentFact) }, 201);
 });
 
 memory.patch('/facts/:id', async (c) => {
-  type FactPatch = {
-    content?: string;
-    category?: MemoryFactCategory;
-    visibility?: 'private' | 'shareable';
-  };
-  const body = await c.req.json<FactPatch>().catch(() => ({}) as FactPatch);
-  // Same guard as the POST path: memory must never absorb a password, OTP or
-  // card number, no matter which endpoint wrote it.
-  if (body.content && containsSecret(body.content)) {
-    return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+  const parsed = patchFactSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: '记忆字段无效', details: parsed.error.issues }, 400);
+  const existing = await getFact(c.req.param('id'));
+  if (!existing || existing.status !== 'active') return c.json({ error: 'fact not found' }, 404);
+  try {
+    const fact = normalizeMemoryFact({ ...existing, ...parsed.data });
+    if (containsSecret(fact.content)) return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+    const updated = await updateFact(existing.id, {
+      content: fact.content, category: fact.category, visibility: fact.visibility, confidence: 1,
+    });
+    if (!updated) return c.json({ error: 'fact not found' }, 404);
+    if (parsed.data.content !== undefined) {
+      const label = humanizeFactKey(updated.factKey, updated.category);
+      await syncWorkingMemoryField(updated.factKey, formatFactContent(updated.content, label, updated.factKey, updated.category));
+      void syncMemoryFactToPlace(updated.factKey, updated.content).catch(() => undefined);
+    }
+    await rebuildMemoryMirrors();
+    return c.json(presentFact(updated));
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : '保存失败' }, 400);
   }
-  const updated = await updateFact(c.req.param('id'), {
-    ...body,
-    // A manual edit is the strongest signal we have.
-    confidence: 1,
-  } as never);
-  if (!updated) return c.json({ error: 'fact not found' }, 404);
-  if (body.content !== undefined) {
-    const label = humanizeFactKey(updated.factKey, updated.category);
-    await syncWorkingMemoryField(updated.factKey, formatFactContent(body.content, label));
-    void syncMemoryFactToPlace(updated.factKey, body.content).catch(() => undefined);
-  }
-  void rebuildMemoryMirrors().catch(() => undefined);
-  return c.json(presentFact(updated));
 });
 
 memory.delete('/facts/:id', async (c) => {
@@ -116,7 +113,7 @@ memory.delete('/facts/:id', async (c) => {
   if (existing) {
     await forgetProfileField(existing.factKey);
   }
-  void rebuildMemoryMirrors().catch(() => undefined);
+  await rebuildMemoryMirrors();
   return c.body(null, 204);
 });
 
@@ -252,6 +249,9 @@ memory.get('/profile', async (c) => {
       label: field.label,
       ask: field.ask,
       why: field.why,
+      group: field.group,
+      category: field.category,
+      optional: Boolean(field.optional),
     })),
     filled: summary.filled,
     missing: summary.missing.map((field) => ({
@@ -259,6 +259,9 @@ memory.get('/profile', async (c) => {
       label: field.label,
       ask: field.ask,
       why: field.why,
+      group: field.group,
+      category: field.category,
+      optional: Boolean(field.optional),
       contextual: Boolean(field.contextual),
     })),
   });
@@ -270,11 +273,19 @@ memory.patch('/profile/:key', async (c) => {
   const field = PROFILE_FIELDS.find((item) => item.key === key);
   if (!field) return c.json({ error: 'unknown profile field' }, 400);
 
-  const body = await c.req.json<{ value?: string }>().catch(() => ({}) as { value?: string });
-  const value = (body.value ?? '').trim();
-  if (!value) return c.json({ error: 'value is required' }, 400);
+  const parsed = z.object({ value: z.string().trim().min(1).max(12000) }).strict()
+    .safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'value is required and must be a non-empty string' }, 400);
+  const value = parsed.data.value;
   if (containsSecret(value)) {
     return c.json({ error: '内容包含敏感凭证（密码/验证码/卡号），已拒绝写入' }, 400);
+  }
+  try {
+    if (normalizeMemoryFact({ factKey: key, category: field.category, content: value }).category === 'important_date') {
+      return c.json({ error: '生日与纪念日请保存为独立的重要日期，勿覆盖画像字段' }, 400);
+    }
+  } catch {
+    return c.json({ error: '画像内容无效' }, 400);
   }
 
   await applyUserEdit({

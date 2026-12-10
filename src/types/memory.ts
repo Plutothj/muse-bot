@@ -2,6 +2,7 @@ export type MemoryFactCategory =
   | 'identity'
   | 'preference'
   | 'relationship'
+  | 'important_date'
   | 'habit'
   | 'project';
 

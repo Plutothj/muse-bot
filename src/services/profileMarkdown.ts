@@ -6,6 +6,13 @@ export const PROFILE_TEMPLATE_LABELS: Record<string, string> = {
   exercise_habit: '运动习惯', diet_preference: '饮食偏好与忌口',
   occupation: '职业', commute_mode: '通勤方式',
   work_location: '常去地点', home_city: '常住城市',
+  family_relationships: '家庭关系', important_contacts: '重要联系人', pets: '宠物',
+  sleep_rhythm: '睡眠节律', work_schedule: '工作节奏', meal_rhythm: '用餐节律', planning_style: '计划方式',
+  health_constraints: '自述健康注意事项', food_allergies: '食物过敏与禁忌', exercise_preference: '运动偏好',
+  career_goals: '职业方向', learning_goals: '学习目标', long_term_goals: '长期愿望',
+  interests: '兴趣爱好', leisure_preference: '休闲偏好', communication_style: '沟通风格',
+  response_detail: '回答详略', language_preference: '常用语言', contact_preference: '联系方式偏好',
+  reminder_preference: '提醒偏好', personal_boundaries: '个人边界',
 };
 
 const PLACEHOLDERS = new Set(['', '-', '—', '无', '暂无', '未知', '未填写', '（未填写）', '起床 / 就寝', '起床/就寝']);

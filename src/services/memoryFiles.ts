@@ -1,4 +1,6 @@
 import type { MemoryEpisode, MemoryFact } from '../types/memory.js';
+import { PROFILE_TEMPLATE_LABELS } from './profileMarkdown.js';
+import { readImportantDate, describeImportantDate, importantDatePresentation } from './importantDates.js';
 
 /**
  * Renders the human-readable memory mirrors.
@@ -12,11 +14,12 @@ const CATEGORY_LABELS: Record<string, string> = {
   identity: '身份与常住地',
   preference: '生活偏好',
   relationship: '重要关系',
+  important_date: '生日与重要日期',
   habit: '作息习惯',
   project: '当前项目',
 };
 
-const CATEGORY_ORDER = ['identity', 'preference', 'relationship', 'habit', 'project'] as const;
+const CATEGORY_ORDER = ['identity', 'important_date', 'relationship', 'preference', 'habit', 'project'] as const;
 
 const FACT_KEY_LABELS: Record<string, string> = {
   display_name: '称呼',
@@ -71,6 +74,7 @@ export function humanizeFactKey(factKey: string, category?: string): string {
 
   const lower = raw.toLowerCase();
   if (FACT_KEY_LABELS[lower]) return FACT_KEY_LABELS[lower];
+  if (PROFILE_TEMPLATE_LABELS[lower]) return PROFILE_TEMPLATE_LABELS[lower];
   if (lower.startsWith('place:')) {
     const tag = lower.slice('place:'.length);
     if (tag === 'home') return '常去地点 · 家';
@@ -94,7 +98,12 @@ export function humanizeFactKey(factKey: string, category?: string): string {
 }
 
 /** Strips raw Markdown syntax and duplicate `标签：` prefixes from fact content. */
-export function formatFactContent(content: string, label?: string, factKey?: string): string {
+export function formatFactContent(content: string, label?: string, factKey?: string, category?: string): string {
+  const date = readImportantDate(content);
+  if (date) return describeImportantDate(date);
+  if (importantDatePresentation({ category: category ?? '', factKey: factKey ?? '', content }).category === 'important_date') {
+    return `${content.trim()} · 日期待确认`;
+  }
   if (factKey?.startsWith('place:')) {
     try {
       const place = JSON.parse(content) as Record<string, unknown>;
@@ -124,7 +133,8 @@ function renderFacts(facts: MemoryFact[]): string {
 
   // A fact with blank content is not a fact. These rows survive when the user
   // clears a slot — deleting 常驻地 leaves home_city holding an empty string.
-  const present = facts.filter((fact) => fact.content.trim().length > 0);
+  const present = facts.filter((fact) => fact.status === 'active' && fact.content.trim().length > 0)
+    .map((fact) => ({ ...fact, ...importantDatePresentation(fact) }));
   const renderedIds = new Set<string>();
 
   for (const category of CATEGORY_ORDER) {
@@ -133,12 +143,12 @@ function renderFacts(facts: MemoryFact[]): string {
     lines.push(`## ${CATEGORY_LABELS[category]}`, '');
     for (const fact of group) {
       renderedIds.add(fact.id);
-      const label = humanizeFactKey(fact.factKey, fact.category);
-      const body = formatFactContent(fact.content, label, fact.factKey) || fact.content.trim();
+      const label = fact.importantDate?.title ?? humanizeFactKey(fact.factKey, fact.category);
+      const body = formatFactContent(fact.content, label, fact.factKey, fact.category) || fact.content.trim();
       const tags: string[] = [];
       if (fact.visibility === 'private') tags.push('私密');
-      if (fact.confidence >= 0.85) tags.push('已确认');
-      else if (fact.confidence < 0.7) tags.push('待确认');
+      if (fact.needsConfirmation || fact.confidence < 0.7) tags.push('待确认');
+      else if (fact.confidence >= 0.85) tags.push('已确认');
       const suffix = tags.length > 0 ? `  _(${tags.join(' · ')})_` : '';
       lines.push(`- **${label}**：${body}${suffix}`);
     }
@@ -224,9 +234,11 @@ export function buildMemoryFiles(input: {
   facts: MemoryFact[];
   episodes: MemoryEpisode[];
 }): Record<'MEMORY.md' | 'USER.md' | 'SOUL.md', string> {
+  const facts = input.facts.filter((fact) => fact.status === 'active')
+    .map((fact) => ({ ...fact, ...importantDatePresentation(fact) }));
   return {
-    'MEMORY.md': renderFacts(input.facts),
-    'USER.md': renderUser(input.episodes, input.facts),
-    'SOUL.md': renderSoul(input.facts),
+    'MEMORY.md': renderFacts(facts),
+    'USER.md': renderUser(input.episodes, facts),
+    'SOUL.md': renderSoul(facts),
   };
 }

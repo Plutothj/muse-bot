@@ -28,6 +28,7 @@ import {
   getCloudModelsState,
   type ThinkingLevel,
 } from './modelConfig.js';
+import { resolveProviderModel, selectChatModel } from './modelProviders.js';
 
 /**
  * Pushes a notification-safe summary when a turn finishes.
@@ -1058,14 +1059,10 @@ export async function chatStreamHandler(c: Context) {
         const manualModelEntry = effectiveModelId
           ? modelsState?.models.find((m) => m.id === effectiveModelId)
           : undefined;
-        const selectedModel =
-          loadedImages.length > 0
-            ? manualModelEntry?.supportsVision
-              ? manualModelEntry.id
-              : visionModel
-            : effectiveMode === 'manual' && effectiveModelId
-              ? effectiveModelId
-              : route.model;
+        const selectedModel = selectChatModel({
+          manual: effectiveMode === 'manual', modelId: effectiveModelId, entry: manualModelEntry,
+          hasImages: loadedImages.length > 0, autoModel: route.model, visionModel,
+        });
         const selectedModelEntry = modelsState?.models.find((m) => m.id === selectedModel);
         const supportsThinking = selectedModelEntry?.supportsThinking ?? true;
         const providerOptions = buildThinkingProviderOptions(
@@ -1078,7 +1075,7 @@ export async function chatStreamHandler(c: Context) {
           memory: { thread: threadId, resource: resourceId },
           requestContext,
           maxSteps: limits.maxSteps,
-          model: selectedModel,
+          model: await resolveProviderModel(selectedModel),
           ...(providerOptions ? { providerOptions } : {}),
           abortSignal: run.controller.signal,
           // Guarantee the final step — or any step after a loop-guard block —

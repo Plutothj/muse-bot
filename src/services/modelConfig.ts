@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { cloudModels, userSettings } from '../db/schema.js';
 import { defaultModel, fastModel, heavyModel, visionModel } from '../mastra/config.js';
+import { getModelProviders, validateProviderModel } from './modelProviders.js';
 
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 export type ModelTierTag = 'fast' | 'standard' | 'heavy' | 'vision';
@@ -14,8 +15,11 @@ export type CloudModelEntry = {
   tier: ModelTierTag;
   supportsThinking: boolean;
   supportsVision: boolean;
+  visionSupport?: 'supported' | 'unsupported' | 'unknown';
   costHint: string;
   isPreset: boolean;
+  providerId?: string;
+  available?: boolean;
 };
 
 export type ModelPreference = {
@@ -216,7 +220,14 @@ export async function listMergedCloudModels(): Promise<CloudModelEntry[]> {
     });
   }
 
-  return out;
+  const discovered = (await getModelProviders()).flatMap((provider) => provider.models);
+  const discoveredIds = new Set(discovered.map((model) => model.id));
+  return [
+    ...discovered.filter((model) => !rowMap.get(model.id)?.hidden),
+    ...out.filter((model) => !discoveredIds.has(model.id)).map((model) => ({
+      ...model, providerId: model.id.split('/')[0], available: false,
+    })),
+  ];
 }
 
 export async function getCloudModelsState(): Promise<CloudModelsState> {
@@ -250,6 +261,10 @@ export async function saveModelPreference(
         ? normalizeThinkingLevel(patch.thinkingLevel)
         : current.thinkingLevel,
   };
+
+  if (next.mode === 'manual' && next.modelId) {
+    await validateProviderModel(next.modelId);
+  }
 
   const now = new Date().toISOString();
   const existing = await db
@@ -292,6 +307,8 @@ export async function upsertCloudModel(input: {
   if (!id || !/^[a-zA-Z0-9._:/-]+$/.test(id)) {
     throw new Error('模型 ID 格式无效，请填写如 provider/model-name 的标识');
   }
+
+  await validateProviderModel(id);
 
   const presetIds = new Set(buildBuiltinPresets().map((p) => p.id));
   const isPreset = presetIds.has(id);
@@ -374,7 +391,8 @@ export async function deleteCloudModel(rawId: string): Promise<{ deleted: boolea
   const id = rawId.trim();
   if (!id) return { deleted: false };
 
-  const preset = buildBuiltinPresets().find((p) => p.id === id);
+  const discovered = (await getModelProviders()).flatMap((provider) => provider.models);
+  const preset = [...discovered, ...buildBuiltinPresets()].find((model) => model.id === id);
   const now = new Date().toISOString();
 
   if (preset) {

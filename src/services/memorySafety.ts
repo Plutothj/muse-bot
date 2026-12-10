@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import type { MemoryCandidate } from '../types/memory.js';
+import { normalizeMemoryFact, readImportantDate } from './importantDates.js';
 
 /**
  * Deterministic secret filter.
@@ -38,8 +39,8 @@ export const memoryExtractionSchema = z.object({
     .array(
       z.object({
         category: z
-          .enum(['identity', 'preference', 'relationship', 'habit', 'project'])
-          .describe('identity=身份/常住地, preference=偏好, relationship=人际关系, habit=作息习惯, project=当前项目'),
+          .enum(['identity', 'preference', 'relationship', 'important_date', 'habit', 'project'])
+          .describe('identity=身份/常住地, preference=偏好, relationship=人际关系, important_date=生日/纪念日/重要日期, habit=作息习惯, project=当前项目'),
         factKey: z
           .string()
           .describe('稳定的语义槽位键，snake_case，如 home_city / coffee_pref / commute_mode'),
@@ -72,11 +73,65 @@ export const memoryExtractionSchema = z.object({
 
 export type MemoryExtraction = z.infer<typeof memoryExtractionSchema>;
 
-/** Drops anything that looks like a credential before it reaches the database. */
-export function sanitizeExtraction(input: MemoryExtraction): MemoryExtraction {
+/** Validate model facts at the same boundary as user edits, then require date evidence. */
+export function sanitizeExtraction(input: MemoryExtraction, context?: {
+  userText: string;
+  timeZone: string;
+  existingFacts: readonly { factKey: string; content: string }[];
+}): MemoryExtraction {
+  const facts = input.facts.flatMap((candidate) => {
+    if (containsSecret(candidate.content) || containsSecret(candidate.factKey)) return [];
+    try {
+      const fact = { ...candidate, ...normalizeMemoryFact(candidate) };
+      if (fact.category !== 'important_date') return [fact];
+      fact.visibility = 'private';
+      if (!context) return [fact];
+      const text = context.userText;
+      const value = readImportantDate(fact.content);
+      const previous = readImportantDate(context.existingFacts.find((item) => item.factKey === fact.factKey)?.content ?? '');
+      const optOut = /(?:不要|不用|不想|别|停止|关闭).{0,12}(?:提醒|主动|关心)|(?:do not|don't|stop).{0,15}remind/i.test(text);
+      const optIn = /(?:开启|打开|恢复|重新|继续|请|要).{0,8}提醒|(?:please|start).{0,12}remind/i.test(text) && !optOut;
+      if (optOut && previous) {
+        fact.content = JSON.stringify({ ...previous, remind: false });
+        return [fact];
+      }
+      // An age, another person's unrelated statement, or the assistant's reply is not a birthday source.
+      const dateSignal = /生日(?!蛋糕|礼物|派对|快乐)|纪念日|重要日[子期]|公历|阳历|农历|阴历|\b(?:birthday|anniversary|lunar|gregorian)\b/i.test(text);
+      if (!dateSignal && !(value && text.includes(value.title) && /\d{1,4}[-/月]\d{1,2}/.test(text))) return [];
+      if (/(?:^|_)birthday_self(?:_|$)|(?:^|_)self_birthday(?:_|$)/i.test(fact.factKey) && !/我的?生日|\bmy birthday\b/i.test(text)) return [];
+      if (!value) return [fact]; // Prose is explicitly pending, never a computed date.
+      value.timeZone = context.timeZone;
+      if (optOut || (previous && !previous.remind && !optIn)) value.remind = false;
+      const lunar = /农历|阴历|闰.{0,3}月|\blunar\b/i.test(text);
+      const solar = /公历|阳历|国历|\bgregorian\b|\b\d{4}-\d{2}-\d{2}\b/i.test(text);
+      if (lunar) {
+        value.calendar = 'lunar';
+        value.date = text.slice(0, 60); // Preserve the stated lunar notation; never convert it.
+      } else if (value.calendar === 'gregorian') {
+        const [month, day] = value.date.slice(-5).split('-').map(Number);
+        const monthDay = value.date.slice(-5);
+        const chinese = new RegExp(`0?${month}月\\s*0?${day}(?:日|号|\\b)`);
+        const numeric = new RegExp(`(?:^|[^0-9])${monthDay}(?:[^0-9]|$)`);
+        const grounded = numeric.test(text) || chinese.test(text);
+        const year = value.date.length === 10 ? value.date.slice(0, 4) : undefined;
+        if (!grounded || (year && !text.includes(year))) {
+          value.calendar = 'unknown';
+          value.date = text.slice(0, 60);
+        } else if (!solar) {
+          value.calendar = 'unknown';
+        }
+      } else if (value.calendar === 'lunar' || value.calendar === 'unknown') {
+        value.calendar = 'unknown';
+        value.date = text.slice(0, 60);
+      }
+      fact.content = JSON.stringify(value);
+      return [fact];
+    } catch { return []; } // Invalid dates must not poison the rest of a valid extraction.
+  });
   return {
     ...input,
-    facts: input.facts.filter((fact) => !containsSecret(fact.content)),
+    facts,
+    forget: input.forget.filter((request) => !containsSecret(request.factKey) && (!context || /忘掉|忘记|删除|删掉|别再提|不要再提|\b(?:forget|delete)\b/i.test(context.userText))),
     episode: input.episode && !containsSecret(input.episode.summary) ? input.episode : null,
   };
 }

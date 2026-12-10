@@ -220,6 +220,7 @@ export type DeferredNotice = {
   dedupTopic?: string;
   deliverAfter: string;
   expiresAt?: string;
+  importantDateFingerprint?: string;
 };
 
 export async function deferNotice(input: {
@@ -230,13 +231,16 @@ export async function deferNotice(input: {
   dedupTopic?: string;
   deliverAfter: Date;
   expiresAt?: Date;
+  importantDateFingerprint?: string;
 }): Promise<void> {
   await db.insert(proactiveDeferred).values({
     id: `defer-${crypto.randomUUID()}`,
     eventType: input.eventType,
     title: input.title,
     body: input.body,
-    reason: input.reason,
+    reason: input.importantDateFingerprint
+      ? JSON.stringify({ reason: input.reason, importantDateFingerprint: input.importantDateFingerprint })
+      : input.reason,
     dedupTopic: input.dedupTopic?.trim() || null,
     deliverAfter: input.deliverAfter.toISOString(),
     expiresAt: input.expiresAt ? input.expiresAt.toISOString() : null,
@@ -260,12 +264,24 @@ export async function dueNotices(now = new Date(), limit = 5): Promise<DeferredN
       await removeDeferred(row.id);
       continue;
     }
+    let reason = row.reason;
+    let importantDateFingerprint: string | undefined;
+    if (reason.startsWith('{')) {
+      try {
+        const envelope = JSON.parse(reason) as Record<string, unknown>;
+        if (typeof envelope.reason === 'string' && typeof envelope.importantDateFingerprint === 'string' && /^[a-f0-9]{24}$/.test(envelope.importantDateFingerprint)) {
+          reason = envelope.reason;
+          importantDateFingerprint = envelope.importantDateFingerprint;
+        }
+      } catch { /* Older queue reasons are plain text. */ }
+    }
     ready.push({
       id: row.id,
       eventType: row.eventType,
       title: row.title,
       body: row.body,
-      reason: row.reason,
+      reason,
+      importantDateFingerprint,
       dedupTopic: row.dedupTopic ?? undefined,
       deliverAfter: row.deliverAfter,
       expiresAt: row.expiresAt ?? undefined,

@@ -18,6 +18,8 @@
     "dist",
     "drizzle.config.ts",
     "tests",
-    "vitest.config.ts"
+    "vitest.config.ts",
+    "vitest.models.config.ts",
+    "vitest.memory.config.ts"
   ]
 }

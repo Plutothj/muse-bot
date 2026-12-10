@@ -4,6 +4,8 @@ import { desc, ne } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { contextEvents } from '../db/schema.js';
 import { listIdeas } from '../storage/spaces.js';
+import { listFacts } from '../storage/memory.js';
+import { upcomingImportantDates, importantDatesFingerprint, stripImportantDateText, type UpcomingImportantDate } from './importantDates.js';
 import type { ContextEventEnvelope, LiveContextSnapshot } from '../types/context.js';
 import { activeGoals, activeGoalsSummary } from './goalContext.js';
 import { getLiveSnapshot } from './liveContext.js';
@@ -50,6 +52,7 @@ export type AtomicWorldState = {
   activeIdeasList: Array<{ id: string; title: string; category: string }>;
   memoryStatic: string;
   memoryDynamic: string;
+  importantDates: UpcomingImportantDate[];
   recentBrainRuns: BrainRunRecord[];
   userPreferences: string;
   fingerprint: string;
@@ -121,6 +124,7 @@ export function computeWorldFingerprint(input: {
   goalSummaryHash: string;
   ideaCount: number;
   upcomingBucket?: string;
+  importantDates?: readonly UpcomingImportantDate[];
 }): string {
   const s = input.snapshot;
   const latBucket = s?.location?.lat !== undefined ? s.location.lat.toFixed(3) : '';
@@ -153,6 +157,7 @@ export function computeWorldFingerprint(input: {
     goalSummaryHash: input.goalSummaryHash,
     ideaCount: input.ideaCount,
     upcomingBucket: input.upcomingBucket ?? '',
+    importantDates: importantDatesFingerprint(input.importantDates ?? []),
   };
   return createHash('sha256').update(JSON.stringify(basis)).digest('hex').slice(0, 16);
 }
@@ -203,6 +208,7 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
     memory,
     recentRuns,
     preferences,
+    dateFacts,
   ] = await Promise.all([
     readProactivity(),
     readDailyBudget(now),
@@ -215,10 +221,12 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
     activeGoalsSummary(6),
     activeGoals(6),
     listIdeas('active'),
-    retrieveMemory({ query, city: snapshot?.location?.city }),
+    retrieveMemory({ query, city: snapshot?.location?.city, purpose: 'proactive' }),
     listBrainRuns(12),
     summarizeProactivePreferences(30),
+    Promise.all([listFacts(), listFacts({ status: 'deleted' }), listFacts({ status: 'superseded' })]).then((groups) => groups.flat()),
   ]);
+  const importantDates = upcomingImportantDates(dateFacts, now);
 
   const { text: localTimeText, hour } = formatLocalTime(now, snapshot?.timezone);
   const timeOfDay = describeTimeOfDay(hour);
@@ -260,6 +268,7 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
     goalSummaryHash,
     ideaCount: activeIdeasList.length,
     upcomingBucket,
+    importantDates,
   });
 
   return {
@@ -278,10 +287,17 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
     activeIdeasList,
     memoryStatic: memory.staticText,
     memoryDynamic: memory.dynamicText,
-    recentBrainRuns: recentRuns,
-    userPreferences: preferences,
+    importantDates,
+    recentBrainRuns: recentRuns.map((run) => ({
+      ...run, title: stripImportantDateText(run.title ?? '', dateFacts), reasoning: stripImportantDateText(run.reasoning, dateFacts),
+    })),
+    userPreferences: stripImportantDateText(preferences, dateFacts),
     fingerprint,
   };
+}
+
+export async function importantDateContextIsCurrent(dates: readonly UpcomingImportantDate[], now = new Date()): Promise<boolean> {
+  return importantDatesFingerprint(dates) === importantDatesFingerprint(upcomingImportantDates(await listFacts(), now));
 }
 
 /** Formats the atomic world state into a clean, structured prompt for the Brain. */
@@ -426,6 +442,12 @@ export function formatWorldStatePrompt(world: AtomicWorldState): string {
         .join('\n')}\n</existing_active_ideas>`,
     );
   }
+
+  sections.push(
+    `<upcoming_important_dates>\n${world.importantDates.length > 0
+      ? world.importantDates.map((date) => JSON.stringify(date)).join('\n')
+      : '暂无已确认且允许主动关心的近期公历日期。'}\n这里只提供未来 30 天的当前有效事实；由你结合用户偏好、关系、预算和情境判断是否发声及内容，不按固定天数机械提醒。未列出的历史日期不可用作提醒依据；私密条目不得向外部透露。\n</upcoming_important_dates>`,
+  );
 
   sections.push(
     `<user_memory>\n${world.memoryStatic}\n${world.memoryDynamic ? `\n[相关动态记忆]\n${world.memoryDynamic}` : ''}\n</user_memory>`,

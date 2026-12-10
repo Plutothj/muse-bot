@@ -3,6 +3,27 @@ import { and, desc, eq, gt, inArray, isNull, lt, or } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { memoryEpisodes, memoryFacts, memoryFiles } from '../db/schema.js';
 import type { MemoryEpisode, MemoryFact, MemoryFactCategory } from '../types/memory.js';
+import { readImportantDate } from '../services/importantDates.js';
+
+let factWriteQueue: Promise<void> = Promise.resolve();
+let factRevision = 0;
+let resetRevision = 0;
+const keyRevisions = new Map<string, number>();
+export type MemorySourceTask = { startedAt: number; revision: number };
+export function startMemorySourceTask(): MemorySourceTask {
+  return { startedAt: Date.now(), revision: factRevision };
+}
+function serializeFactWrite<T>(write: () => Promise<T>): Promise<T> {
+  const task = factWriteQueue.then(write);
+  factWriteQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+function touchKey(key: string): void { keyRevisions.set(key, ++factRevision); }
+function sourceIsStale(key: string, source?: MemorySourceTask): boolean {
+  return Boolean(source && (source.revision < resetRevision || source.revision < (keyRevisions.get(key) ?? 0)));
+}
+export class FactWriteConflict extends Error {}
+export class MemorySourceInvalidated extends Error {}
 
 /**
  * L1/L2 memory repository.
@@ -142,6 +163,8 @@ export type FactUpsertInput = {
   confidence?: number;
   visibility?: MemoryFact['visibility'];
   sourceRef?: string;
+  sourceTask?: MemorySourceTask;
+  createOnly?: boolean;
 };
 
 /**
@@ -153,86 +176,80 @@ export type FactUpsertInput = {
 export async function upsertFact(input: FactUpsertInput): Promise<{
   fact: MemoryFact;
   superseded: MemoryFact | null;
+  written: boolean;
 }> {
-  const updatedAt = now();
-  const id = `fact-${crypto.randomUUID()}`;
-  const confidence = input.confidence ?? 0.8;
-  const visibility = input.visibility ?? 'private';
-
-  const superseded = await db.transaction(async (tx) => {
-    const existing = await tx
-      .select()
-      .from(memoryFacts)
-      .where(
-        and(
-          eq(memoryFacts.factKey, input.factKey),
-          eq(memoryFacts.status, 'active'),
-        ),
-      );
-
-    const previous = existing[0] ? toFact(existing[0]) : null;
-
-    // Only overwrite when the incoming fact is at least as trustworthy: a
-    // model guess must not clobber something the user said directly.
-    if (previous && previous.content === input.content) {
-      await tx
-        .update(memoryFacts)
-        .set({ confidence: Math.max(previous.confidence, confidence), updatedAt })
-        .where(eq(memoryFacts.id, previous.id));
-      return null;
-    }
-
-    if (previous) {
-      await tx
-        .update(memoryFacts)
-        .set({ status: 'superseded', supersededBy: id, updatedAt })
-        .where(eq(memoryFacts.id, previous.id));
-    }
-
-    await tx.insert(memoryFacts).values({
-      id,
-      category: input.category,
-      factKey: input.factKey,
-      content: input.content,
-      confidence,
-      visibility,
-      sourceRef: input.sourceRef ?? null,
-      status: 'active',
-      updatedAt,
+  return serializeFactWrite(async () => {
+    if (sourceIsStale(input.factKey, input.sourceTask)) throw new MemorySourceInvalidated('记忆已被用户修改或遗忘');
+    const updatedAt = now();
+    const result = await db.transaction(async (tx) => {
+      const rows = await tx.select().from(memoryFacts).where(eq(memoryFacts.factKey, input.factKey));
+      const previous = rows.find((row) => row.status === 'active');
+      const deleted = rows.filter((row) => row.status === 'deleted');
+      if (input.createOnly && ((!previous && deleted.length > 0) || (previous && previous.content !== input.content))) {
+        throw new FactWriteConflict('此日期已被修改或删除，请刷新后显式编辑，重复导入不会覆盖');
+      }
+      if (input.sourceTask && deleted.some((row) => Date.parse(row.updatedAt) > input.sourceTask!.startedAt)) {
+        throw new MemorySourceInvalidated('抽取开始后此记忆已被遗忘');
+      }
+      if (previous && input.createOnly) return { fact: toFact(previous), superseded: null, written: false };
+      const confidence = input.confidence ?? 0.8;
+      if (previous && input.sourceTask) {
+        const before = readImportantDate(previous.content);
+        const after = readImportantDate(input.content);
+        if (before?.person && after?.person && before.person !== after.person) {
+          throw new MemorySourceInvalidated('不同人物的日期不可合并到同一事实键');
+        }
+      }
+      if (previous && input.sourceTask && previous.confidence >= 1 && previous.content !== input.content) {
+        // A fresh explicit opt-out may narrow consent, never re-enable a manual opt-out.
+        const before = readImportantDate(previous.content);
+        const after = readImportantDate(input.content);
+        const isOptOut = before && after && before.remind && !after.remind &&
+          JSON.stringify({ ...before, remind: false }) === JSON.stringify(after);
+        if (!isOptOut) throw new MemorySourceInvalidated('已确认的手动记忆不可被模型覆盖');
+      }
+      if (previous && input.sourceTask && previous.confidence > confidence && previous.content !== input.content) {
+        throw new MemorySourceInvalidated('低置信度抽取不可覆盖已确认事实');
+      }
+      const visibility = input.sourceTask && previous?.confidence === 1
+        ? previous.visibility as MemoryFact['visibility']
+        : input.visibility ?? previous?.visibility as MemoryFact['visibility'] | undefined ?? 'private';
+      const sourceRef = input.sourceRef ?? previous?.sourceRef ?? undefined;
+      if (previous && previous.content === input.content) {
+        const patch = {
+          confidence: Math.max(previous.confidence, confidence),
+          category: input.category,
+          visibility,
+          sourceRef: previous.sourceRef ?? sourceRef ?? null,
+          updatedAt,
+        };
+        await tx.update(memoryFacts).set(patch).where(eq(memoryFacts.id, previous.id));
+        return { fact: toFact({ ...previous, ...patch }), superseded: null, written: true };
+      }
+      const id = `fact-${crypto.randomUUID()}`;
+      if (previous) {
+        await tx.update(memoryFacts).set({ status: 'superseded', supersededBy: id, updatedAt }).where(eq(memoryFacts.id, previous.id));
+      }
+      const row = {
+        id, category: input.category, factKey: input.factKey, content: input.content,
+        confidence, visibility, sourceRef: sourceRef ?? null, status: 'active', supersededBy: null, updatedAt,
+      };
+      await tx.insert(memoryFacts).values(row);
+      return { fact: toFact(row), superseded: previous ? toFact(previous) : null, written: true };
     });
-
-    return previous;
+    if (result.written) {
+      touchKey(input.factKey);
+      if (result.fact.content.trim()) {
+        void import('../services/factRecall.js').then(({ indexFact }) => indexFact(result.fact))
+          .catch((error) => console.warn('[memory] fact index failed', error));
+      }
+      if (result.superseded) {
+        void import('../services/factRecall.js').then(({ unindexFact }) => unindexFact(result.superseded!.id))
+          .catch((error) => console.warn('[memory] superseded unindex failed', error));
+      }
+    }
+    return result;
   });
-
-  const fact: MemoryFact = {
-    id,
-    category: input.category,
-    factKey: input.factKey,
-    content: input.content,
-    confidence,
-    visibility,
-    sourceRef: input.sourceRef,
-    status: 'active',
-    updatedAt,
-  };
-
-  // Keep the vector index in step with the row without making the write depend
-  // on an embedding call: a provider outage must not lose a fact the user just
-  // stated. A failed embed is picked up by the backfill pass.
-  if (fact.content.trim().length > 0) {
-    void import('../services/factRecall.js')
-      .then(({ indexFact }) => indexFact(fact))
-      .catch((error) => console.warn('[memory] fact index failed', error));
-  }
-  // The superseded row must stop matching, or a value the user just replaced
-  // keeps getting recalled.
-  if (superseded) {
-    void import('../services/factRecall.js')
-      .then(({ unindexFact }) => unindexFact(superseded.id))
-      .catch((error) => console.warn('[memory] superseded unindex failed', error));
-  }
-
-  return { fact, superseded };
 }
 
 export async function listFacts(input?: {
@@ -270,21 +287,37 @@ export async function updateFact(
   id: string,
   patch: Partial<Pick<MemoryFact, 'content' | 'category' | 'confidence' | 'visibility'>>,
 ): Promise<MemoryFact | null> {
-  const set: Partial<typeof memoryFacts.$inferInsert> = { updatedAt: now() };
-  if (patch.content !== undefined) set.content = patch.content;
-  if (patch.category !== undefined) set.category = patch.category;
-  if (patch.confidence !== undefined) set.confidence = patch.confidence;
-  if (patch.visibility !== undefined) set.visibility = patch.visibility;
-  await db.update(memoryFacts).set(set).where(eq(memoryFacts.id, id));
-  return getFact(id);
+  return serializeFactWrite(async () => {
+    const existing = await getFact(id);
+    if (!existing || existing.status !== 'active') return null;
+    const set: Partial<typeof memoryFacts.$inferInsert> = { updatedAt: now(), sourceRef: existing.sourceRef ?? 'user:memory-console' };
+    if (patch.content !== undefined) set.content = patch.content;
+    if (patch.category !== undefined) set.category = patch.category;
+    if (patch.confidence !== undefined) set.confidence = patch.confidence;
+    if (patch.visibility !== undefined) set.visibility = patch.visibility;
+    await db.update(memoryFacts).set(set).where(eq(memoryFacts.id, id));
+    touchKey(existing.factKey);
+    const updated = await getFact(id);
+    if (updated) {
+      void import('../services/factRecall.js').then(({ indexFact }) => indexFact(updated))
+        .catch((error) => console.warn('[memory] edited fact index failed', error));
+    }
+    return updated;
+  });
 }
 
 /** Soft delete: the record stays for audit, but is never recalled again. */
-export async function deleteFact(id: string): Promise<void> {
-  await db
-    .update(memoryFacts)
-    .set({ status: 'deleted', updatedAt: now() })
-    .where(eq(memoryFacts.id, id));
+export async function deleteFact(id: string, sourceTask?: MemorySourceTask): Promise<boolean> {
+  return serializeFactWrite(async () => {
+    const existing = await getFact(id);
+    if (!existing || existing.status !== 'active' || sourceIsStale(existing.factKey, sourceTask)) return false;
+    if (sourceTask && Date.parse(existing.updatedAt) > sourceTask.startedAt) return false;
+    await db.update(memoryFacts).set({ status: 'deleted', updatedAt: now() }).where(eq(memoryFacts.id, id));
+    touchKey(existing.factKey);
+    void import('../services/factRecall.js').then(({ unindexFact }) => unindexFact(id))
+      .catch((error) => console.warn('[memory] deleted fact unindex failed', error));
+    return true;
+  });
 }
 
 /** Used by the rollback engine to revive a superseded fact. */
@@ -305,8 +338,11 @@ export async function restoreFact(id: string, alsoDeactivate?: string): Promise<
 }
 
 export async function resetMemory(): Promise<void> {
-  await db.delete(memoryEpisodes);
-  await db.delete(memoryFacts);
+  return serializeFactWrite(async () => {
+    resetRevision = ++factRevision;
+    await db.delete(memoryEpisodes);
+    await db.delete(memoryFacts);
+  });
 }
 
 /** Bumps the profile's `updatedAt` footprint without changing content. */

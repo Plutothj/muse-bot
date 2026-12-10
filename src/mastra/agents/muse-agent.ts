@@ -11,6 +11,7 @@ import { buildStaticSystemPrompt, type MusePromptContext } from '../prompts/syst
 import { retrieveMemory } from '../../services/memoryRetriever.js';
 import { activeGoalsSummary } from '../../services/goalContext.js';
 import { buildProfileStaticPrompt, buildProfileSummary } from '../../services/userProfile.js';
+import { PROFILE_TEMPLATE_LABELS } from '../../services/profileMarkdown.js';
 import { deviceTools } from '../tools/deviceTools.js';
 import { webSearchTool } from '../tools/deepseek-search.js';
 import { locationTools } from '../tools/locationTools.js';
@@ -121,23 +122,13 @@ const memory = new Memory({
       enabled: true,
       scope: 'resource',
       template: `# 用户画像
-- **称呼**:
-- **性别**:
-- **年龄段**:
-- **身高(cm)**:
-- **体重(kg)**:
-- **起床时间**:
-- **就寝时间**:
-- **运动习惯**:
-- **饮食偏好与忌口**:
-- **职业**:
-- **通勤方式**:
-- **常住城市**:
-- **常去地点**:
+${Object.values(PROFILE_TEMPLATE_LABELS).map((label) => `- **${label}**:`).join('\n')}
 - **其他长期偏好**:
 
 # 注意事项
 - 记录用户亲口说过的事实；明确标注为设备活动记录的运动规律可保留来源，不推测其他画像。
+- 可选画像随自然沟通逐渐了解，未知留空，不连续盘问，不从使用记录推断家庭、疾病或身份。
+- 生日、纪念日交给 important_date 事实管理，不从年龄推生日、不把农历当公历，不在画像里复制提醒日期。
 - 起床时间与就寝时间是两个独立条目，绝不合并成“作息”。
 - 身高、体重、性别、年龄属于敏感信息，不要主动对外提及。
 - 不记录密码、验证码、银行卡、身份证、API 密钥。

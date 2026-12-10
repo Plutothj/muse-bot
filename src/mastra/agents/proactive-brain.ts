@@ -219,7 +219,7 @@ export const brainMemoryRecallTool = createTool({
   }),
   execute: async (input) => {
     const snap = getLiveSnapshot();
-    const mem = await retrieveMemory({ query: input.query, city: snap?.location?.city });
+    const mem = await retrieveMemory({ query: input.query, city: snap?.location?.city, purpose: 'proactive' });
     return {
       ok: true,
       recalledFacts: mem.recalledFacts.slice(0, 6).map((f) => `${f.factKey}: ${f.content}`),
@@ -260,6 +260,7 @@ const PROACTIVE_BRAIN_INSTRUCTIONS = `你是 Muse 的「主动感知大脑（Jar
 5. **严守去重与用户偏好**：
    - 仔细查看 \`<recent_brain_history>\` 和 \`<user_proactive_preferences>\`：用户已经收到过、要求少推、拒绝过或撤销过的主题，绝对不要重复打扰。
    - 为每次非 \`silent\` 决策起一个精准稳定的语义 \`dedupTopic\`（如 \`rain_umbrella_today\`、\`parcel_pickup_home\`、\`missed_call_followup\`、\`morning_brief_daily\`），让不同触发源不会重复推送同一件事。
+   - 重要日期只以 \`<upcoming_important_dates>\` 的当前事实为依据；不从年龄推生日，不换算农历，不用历史摘要补回已删除或关闭提醒的日期。允许主动关心不等于必须提醒；由你判断是否值得、何时说、说什么，不套固定日期提醒话术。
 6. **特殊定时任务**：
    - 当 \`trigger.kind === 'morning_brief'\` 或 \`'evening_recap'\` 时，优先调用一次 \`check_weather_outlook\`（晨间必查），结合今日日程、目标、通知与记忆生成结构化简报；一般选 \`write_feed\`（带 2~4 条精炼 \`summaryBullets\`），仅当存在强时效预警（暴雨/即将迟到）时才选 \`notify_user\`。
    - 当 \`trigger.kind === 'manual_probe'\` 时，如实基于当前全部事实做最真实的判断（如果确实没什么紧急事，依然可以客观地给出 \`silent\` 或 \`write_feed\` 并在 \`reasoning\` 中清晰解释你看到了哪些事实以及为何这样决策）。`;

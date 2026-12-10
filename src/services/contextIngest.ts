@@ -5,6 +5,7 @@ import { recordEvent } from '../storage/events.js';
 import { getLiveSnapshot, setLiveSnapshot } from './liveContext.js';
 import { evaluateAndDeliver } from './proactiveDelivery.js';
 import { pushToClients } from './serverPush.js';
+import { acceptLocalProactiveReceipt } from './localProactiveReceipt.js';
 
 function merge(current: LiveContextSnapshot | null, delta: LiveContextSnapshot): LiveContextSnapshot {
   return {
@@ -74,7 +75,18 @@ export async function ingestContextEvents(events: ContextEventEnvelope[]): Promi
       .catch(() => undefined);
     accepted += 1;
 
+    let deviceHandled: boolean;
     try {
+      deviceHandled = await acceptLocalProactiveReceipt(event.payload?.__localProactive);
+    } catch (error) {
+      seen.delete(event.eventId);
+      throw error;
+    }
+    try {
+      if (deviceHandled) {
+        deliveries.push({ eventId: event.eventId, delivered: 'device', tier: 0, reason: '端侧已判断，云端不重复发声' });
+        continue;
+      }
       const outcome = await evaluateAndDeliver(event);
       deliveries.push({
         eventId: event.eventId,

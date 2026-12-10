@@ -1,4 +1,4 @@
-import { deleteFact, listFacts, upsertFact } from '../storage/memory.js';
+import { deleteFact, listFacts, startMemorySourceTask, upsertFact, type MemorySourceTask } from '../storage/memory.js';
 import type { MemoryFact } from '../types/memory.js';
 import { cleanProfileValue, PROFILE_TEMPLATE_LABELS, readProfileValue, writeProfileValue } from './profileMarkdown.js';
 
@@ -36,9 +36,40 @@ export type ProfileField = {
    * mentions running or dieting.
    */
   contextual?: boolean;
+  group?: string;
+  optional?: boolean;
 };
 
-export const PROFILE_FIELDS: ProfileField[] = [
+const OPTIONAL_PROFILE_FIELDS: Array<Pick<ProfileField, 'key' | 'label' | 'category' | 'group'>> = [
+  { key: 'family_relationships', label: '家庭关系', category: 'relationship', group: 'relationships' },
+  { key: 'important_contacts', label: '重要联系人', category: 'relationship', group: 'relationships' },
+  { key: 'pets', label: '宠物', category: 'relationship', group: 'relationships' },
+  { key: 'sleep_rhythm', label: '睡眠节律', category: 'habit', group: 'routine' },
+  { key: 'work_schedule', label: '工作节奏', category: 'habit', group: 'routine' },
+  { key: 'meal_rhythm', label: '用餐节律', category: 'habit', group: 'routine' },
+  { key: 'planning_style', label: '计划方式', category: 'preference', group: 'routine' },
+  { key: 'health_constraints', label: '自述健康注意事项', category: 'habit', group: 'wellbeing' },
+  { key: 'food_allergies', label: '食物过敏与禁忌', category: 'preference', group: 'wellbeing' },
+  { key: 'exercise_preference', label: '运动偏好', category: 'preference', group: 'wellbeing' },
+  { key: 'career_goals', label: '职业方向', category: 'project', group: 'work' },
+  { key: 'learning_goals', label: '学习目标', category: 'project', group: 'work' },
+  { key: 'long_term_goals', label: '长期愿望', category: 'project', group: 'work' },
+  { key: 'interests', label: '兴趣爱好', category: 'preference', group: 'interests' },
+  { key: 'leisure_preference', label: '休闲偏好', category: 'preference', group: 'interests' },
+  { key: 'communication_style', label: '沟通风格', category: 'preference', group: 'communication' },
+  { key: 'response_detail', label: '回答详略', category: 'preference', group: 'communication' },
+  { key: 'language_preference', label: '常用语言', category: 'preference', group: 'communication' },
+  { key: 'contact_preference', label: '联系方式偏好', category: 'preference', group: 'communication' },
+  { key: 'reminder_preference', label: '提醒偏好', category: 'preference', group: 'communication' },
+  { key: 'personal_boundaries', label: '个人边界', category: 'preference', group: 'communication' },
+];
+const BASE_PROFILE_GROUPS: Record<string, string> = {
+  display_name: 'identity', gender: 'identity', age_range: 'identity', home_city: 'identity',
+  height_cm: 'wellbeing', weight_kg: 'wellbeing', exercise_habit: 'wellbeing', diet_preference: 'wellbeing',
+  wake_time: 'routine', sleep_time: 'routine', commute_mode: 'routine', occupation: 'work', work_location: 'work',
+};
+
+const profileFields: ProfileField[] = [
   {
     key: 'display_name',
     label: '怎么称呼你',
@@ -146,7 +177,13 @@ export const PROFILE_FIELDS: ProfileField[] = [
     ask: '你平时常住哪个城市？查天气和本地推荐会更准。',
     why: '决定本地天气、出行与生活推荐默认城市',
   },
+  ...OPTIONAL_PROFILE_FIELDS.map((field): ProfileField => ({
+    ...field, optional: true, contextual: true, weight: 0,
+    ask: `关于${field.label}，有希望我了解的吗？`,
+    why: '仅在用户主动分享时逐步了解；未知留空，不推测或连续追问',
+  })),
 ];
+export const PROFILE_FIELDS: ProfileField[] = profileFields.map((field) => ({ ...field, group: field.group ?? BASE_PROFILE_GROUPS[field.key] }));
 
 /** A field the profile still wants, with its current state. */
 export type ProfileGap = ProfileField & { status: 'missing' | 'stale' };
@@ -154,7 +191,7 @@ export type ProfileGap = ProfileField & { status: 'missing' | 'stale' };
 export type ProfileSummary = {
   /** 0-100, weighted. */
   completeness: number;
-  filled: Array<{ key: string; label: string; content: string }>;
+  filled: Array<{ key: string; label: string; content: string; confidence?: number; sourceRef?: string; updatedAt?: string; visibility?: MemoryFact['visibility'] }>;
   missing: ProfileGap[];
   /** Fields worth asking about right now given the current turn. */
   askable: ProfileGap[];
@@ -202,9 +239,15 @@ export function startProfileSourceTask(): ProfileSourceTask {
 export async function syncWorkingMemoryField(
   key: string,
   value: string | null,
-  options: { onlyIfMissing?: boolean; sourceTask?: ProfileSourceTask } = {},
+  options: {
+    onlyIfMissing?: boolean;
+    sourceTask?: ProfileSourceTask;
+    memorySourceTask?: MemorySourceTask;
+    provenance?: { confidence: number; sourceRef: string };
+  } = {},
 ): Promise<void> {
   if (!PROFILE_TEMPLATE_LABELS[key]) return;
+  const memorySourceTask = options.memorySourceTask ?? (options.provenance ? startMemorySourceTask() : undefined);
   // Concurrent extraction, console edits and event batches must not lose each
   // other's fields through parallel read/modify/write of the Markdown block.
   const task = profileWriteQueue.then(async () => {
@@ -215,8 +258,9 @@ export async function syncWorkingMemoryField(
     );
     if (invalidated()) return;
     if (source) {
-      const deleted = await listFacts({ status: 'deleted' });
+      const [deleted, active] = await Promise.all([listFacts({ status: 'deleted' }), listFacts()]);
       if (deleted.some((fact) => fact.factKey === key && Date.parse(fact.updatedAt) > source.startedAt)) return;
+      if (active.some((fact) => fact.factKey === key && fact.confidence >= 1 && fact.content !== value)) return;
     }
     const { mastra } = await import('../mastra/index.js');
     const agentMemory = await mastra.getAgent('museAgent').getMemory();
@@ -226,6 +270,13 @@ export async function syncWorkingMemoryField(
     if (options.onlyIfMissing && readProfileValue(existing, key)) return;
     const next = writeProfileValue(existing, key, value);
     await agentMemory.updateWorkingMemory({ threadId: 'main', resourceId: 'owner', workingMemory: next });
+    if (options.provenance && value && !invalidated()) {
+      const field = PROFILE_FIELDS.find((item) => item.key === key);
+      if (field) await upsertFact({
+        factKey: key, content: value, category: field.category, visibility: 'private',
+        ...options.provenance, sourceTask: memorySourceTask,
+      });
+    }
   });
   profileWriteQueue = task.catch(() => undefined);
   return task;
@@ -289,11 +340,18 @@ export async function buildProfileSummary(turnText?: string): Promise<ProfileSum
   for (const field of PROFILE_FIELDS) {
     const fromMemory = readProfileValue(block, field.key);
     const fact = byKey.get(field.key);
-    const content = fromMemory ?? (fact ? cleanProfileValue(fact.content, [field.label, PROFILE_TEMPLATE_LABELS[field.key] ?? field.label]) : null);
+    const stored = fact ? cleanProfileValue(fact.content, [field.label, PROFILE_TEMPLATE_LABELS[field.key] ?? field.label]) : null;
+    const content = fact && fact.confidence >= 1 ? stored : fromMemory ?? stored;
 
     if (content) {
       earned += field.weight;
-      filled.push({ key: field.key, label: field.label, content });
+      const evidence = fact && stored === content ? {
+        ...(typeof fact.confidence === 'number' ? { confidence: fact.confidence } : {}),
+        ...(fact.sourceRef ? { sourceRef: fact.sourceRef } : {}),
+        ...(fact.updatedAt ? { updatedAt: fact.updatedAt } : {}),
+        ...(fact.visibility ? { visibility: fact.visibility } : {}),
+      } : {};
+      filled.push({ key: field.key, label: field.label, content, ...evidence });
     } else {
       missing.push({ ...field, status: 'missing' });
     }
@@ -308,7 +366,7 @@ export async function buildProfileSummary(turnText?: string): Promise<ProfileSum
       )
     : false;
 
-  const askable = missing.filter((field) => !field.contextual || topicRelevant);
+  const askable = missing.filter((field) => !field.optional && (!field.contextual || topicRelevant));
 
   return {
     completeness,
@@ -351,7 +409,8 @@ export function buildProfileStaticPrompt(summary: ProfileSummary): string {
       ? summary.filled.map((item) => `- ${item.label}：${item.content}`)
       : ['- （还没有任何资料）']),
     '',
-    '仍未知的：' + (summary.missing.map((item) => item.label).join('、') || '无'),
+    '仍未知的基础资料：' + (summary.missing.filter((item) => !item.optional).map((item) => item.label).join('、') || '无'),
+    '家庭关系、节律、健康注意事项、职业目标、兴趣和沟通边界等可选资料，仅随自然对话逐步了解；未知留空，不主动逐项盘问。',
     '',
     '**收集规则（必须遵守）**：',
     '- 用户回避、说不方便、或直接聊别的，就跳过，不要追问，也不要换个问法再试。',

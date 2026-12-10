@@ -1,18 +1,20 @@
-import { eq, and } from 'drizzle-orm';
-
-import { db } from '../db/index.js';
-import { memoryFacts, memoryFiles } from '../db/schema.js';
+import { memoryFiles } from '../db/schema.js';
 import {
   addEpisode,
+  deleteFact,
+  MemorySourceInvalidated,
   listCoreFacts,
   listFacts,
   listRecentEpisodes,
   readMemoryFile,
   upsertFact,
   writeMemoryFile,
+  type MemorySourceTask,
 } from '../storage/memory.js';
 import type { MemoryFact } from '../types/memory.js';
-import { buildMemoryFiles } from './memoryFiles.js';
+import { buildMemoryFiles, formatFactContent } from './memoryFiles.js';
+import { classifyMemoryCategory, normalizeMemoryFact, stripImportantDateText } from './importantDates.js';
+import { containsSecret } from './memorySafety.js';
 import { recallFactIds } from './factRecall.js';
 
 /**
@@ -153,8 +155,9 @@ async function readWorkingMemoryProfile(): Promise<string | null> {
 export async function retrieveMemory(input: {
   query?: string;
   city?: string;
+  purpose?: 'chat' | 'proactive';
 }): Promise<RetrievedMemory> {
-  const [core, allFacts, episodes, mirrors, workingProfile] = await Promise.all([
+  const [core, allFacts, episodes, mirrors, rawWorkingProfile, dateHistory] = await Promise.all([
     listCoreFacts(CORE_LINE_BUDGET),
     listFacts(),
     listRecentEpisodes({ days: 7, limit: 20 }),
@@ -163,13 +166,24 @@ export async function retrieveMemory(input: {
     // so an edit in /settings/memory changed nothing the model could see.
     readMemoryMirrors(),
     readWorkingMemoryProfile(),
+    input.purpose === 'proactive'
+      ? Promise.all([listFacts({ status: 'deleted' }), listFacts({ status: 'superseded' })]).then((groups) => groups.flat())
+      : Promise.resolve([]),
   ]);
+  // Dates reach the proactive brain only through the current structured date facts.
+  // This also screens legacy dates copied into USER/SOUL/WorkingMemory/episodes.
+  const dateFacts = [...allFacts, ...dateHistory];
+  const clean = (text: string) => input.purpose === 'proactive' ? stripImportantDateText(text, dateFacts) : text;
+  const workingProfile = rawWorkingProfile ? clean(rawWorkingProfile) : null;
+  const usable = (fact: MemoryFact) => fact.content.trim().length > 0 && (
+    input.purpose !== 'proactive' || (classifyMemoryCategory(fact) !== 'important_date' && clean(fact.content) === fact.content.trim())
+  );
 
   // Blank facts are cleared slots, not knowledge (see memoryFiles.renderFacts).
   // Keeping them here made the model see an empty, "confirmed" home_city and
   // then fill it in from whatever stale city the snapshot still carried.
-  const usableCore = core.filter((fact) => fact.content.trim().length > 0);
-  const usableFacts = allFacts.filter((fact) => fact.content.trim().length > 0);
+  const usableCore = core.filter(usable);
+  const usableFacts = allFacts.filter(usable);
 
   const coreIds = new Set(usableCore.map((fact) => fact.id));
   const candidates = usableFacts.filter((fact) => !coreIds.has(fact.id));
@@ -201,6 +215,7 @@ export async function retrieveMemory(input: {
 
   // Recency-decayed episode recall; bias toward the city we are in right now.
   const episodesScored = episodes
+    .filter((episode) => clean(episode.summary) === episode.summary.trim())
     .map((episode) => {
       const ageDays = (Date.now() - new Date(episode.occurredAt).getTime()) / 864e5;
       const recency = Math.max(0.2, 1 - ageDays / 7);
@@ -229,7 +244,7 @@ export async function retrieveMemory(input: {
     // to remove.
     staticLines.push('【核心画像】');
     for (const fact of usableCore) {
-      staticLines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考，对外沟通严禁提及]' : ''}`);
+      staticLines.push(`- ${formatFactContent(fact.content, undefined, fact.factKey)}${fact.visibility === 'private' ? ' [仅内部参考，对外沟通严禁提及]' : ''}`);
     }
   }
   if (mirrors.length > 0) {
@@ -239,7 +254,7 @@ export async function retrieveMemory(input: {
     let budget = MIRROR_BUDGET_CHARS;
     for (const file of mirrors) {
       if (budget <= 0) break;
-      const body = file.content.trim().slice(0, budget);
+      const body = clean(file.content).trim().slice(0, budget);
       budget -= body.length;
       staticLines.push(`--- ${file.name} ---`, body);
     }
@@ -251,7 +266,7 @@ export async function retrieveMemory(input: {
   if (recalledFacts.length > 0) {
     dynamicLines.push('【相关记忆】');
     for (const fact of recalledFacts) {
-      dynamicLines.push(`- ${fact.content}${fact.visibility === 'private' ? ' [仅内部参考]' : ''}`);
+      dynamicLines.push(`- ${formatFactContent(fact.content, undefined, fact.factKey)}${fact.visibility === 'private' ? ' [仅内部参考]' : ''}`);
     }
   }
   if (episodesScored.length > 0) {
@@ -282,14 +297,16 @@ export async function retrieveMemory(input: {
  * Nightly maintenance: prune expired trivia, then re-render the Markdown
  * mirrors the user can read and edit.
  */
-export async function rebuildMemoryMirrors(): Promise<{ files: Record<string, string> }> {
-  const [facts, episodes] = await Promise.all([listFacts(), listRecentEpisodes({ days: 14, limit: 40 })]);
-  const files = buildMemoryFiles({ facts, episodes });
-
-  for (const [name, content] of Object.entries(files)) {
-    await writeMemoryFile(name, content);
-  }
-  return { files };
+let mirrorWriteQueue: Promise<unknown> = Promise.resolve();
+export function rebuildMemoryMirrors(): Promise<{ files: Record<string, string> }> {
+  const task = mirrorWriteQueue.then(async () => {
+    const [facts, episodes] = await Promise.all([listFacts(), listRecentEpisodes({ days: 14, limit: 40 })]);
+    const files = buildMemoryFiles({ facts, episodes });
+    for (const [name, content] of Object.entries(files)) await writeMemoryFile(name, content);
+    return { files };
+  });
+  mirrorWriteQueue = task.catch(() => undefined);
+  return task;
 }
 
 /**
@@ -303,37 +320,42 @@ export async function applyExtraction(input: {
     content: string;
     confidence?: number;
     visibility?: 'private' | 'shareable';
+    sourceRef?: string;
   }>;
   forget?: Array<{ factKey: string }>;
   episode?: { summary: string; category: string; importance: number } | null;
   threadId?: string;
+  sourceTask?: MemorySourceTask;
+  createOnly?: boolean;
 }): Promise<{ written: number; forgotten: number; episode: boolean }> {
   let written = 0;
   let forgotten = 0;
 
-  for (const fact of input.facts) {
-    await upsertFact({
-      category: fact.category as never,
-      factKey: fact.factKey,
-      content: fact.content,
-      confidence: fact.confidence,
-      visibility: fact.visibility,
-      sourceRef: input.threadId,
-    });
-    written += 1;
+  const forgottenKeys = new Set((input.forget ?? []).map((request) => request.factKey));
+  for (const candidate of input.facts) {
+    if (forgottenKeys.has(candidate.factKey)) continue;
+    try {
+      const fact = normalizeMemoryFact(candidate);
+      if ([fact.content, fact.factKey, fact.sourceRef ?? ''].some(containsSecret)) throw new Error('内容包含敏感凭证，已拒绝写入');
+      const result = await upsertFact({
+        ...fact,
+        confidence: candidate.confidence,
+        sourceRef: fact.sourceRef ?? input.threadId,
+        sourceTask: input.sourceTask,
+        createOnly: input.createOnly && fact.category === 'important_date',
+      });
+      if (result.written !== false) written += 1;
+    } catch (error) {
+      if (error instanceof MemorySourceInvalidated) continue;
+      if (input.sourceTask) continue; // One malformed model fact must not discard the valid batch.
+      throw error;
+    }
   }
 
   for (const request of input.forget ?? []) {
-    const rows = await db
-      .select()
-      .from(memoryFacts)
-      .where(and(eq(memoryFacts.factKey, request.factKey), eq(memoryFacts.status, 'active')));
+    const rows = (await listFacts()).filter((fact) => fact.factKey === request.factKey);
     for (const row of rows) {
-      await db
-        .update(memoryFacts)
-        .set({ status: 'deleted', updatedAt: new Date().toISOString() })
-        .where(eq(memoryFacts.id, row.id));
-      forgotten += 1;
+      if (await deleteFact(row.id, input.sourceTask)) forgotten += 1;
     }
   }
 

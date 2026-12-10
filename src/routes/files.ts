@@ -217,6 +217,9 @@ files.post('/uploads', async (c) => {
   const name = safeName(displayName)
   const fileId = randomUUID()
   const contentType = inferMimeType(displayName, file.type)
+  if (contentType.startsWith('image/') && !objectStorageEnabled) {
+    return c.json({ error: '图片持久存储未配置，请配置 MinIO/S3 后重试' }, 503)
+  }
   const bytes = new Uint8Array(await file.arrayBuffer())
   const key = `uploads/${fileId}/v1`
 
@@ -296,6 +299,8 @@ files.get('/uploads/:fileId', async (c) => {
   if (!object) return c.json({ error: 'object not found' }, 404)
 
   c.header('Content-Type', latest.contentType || 'application/octet-stream')
+  c.header('Cache-Control', 'private, no-cache')
+  c.header('Vary', 'Authorization')
   c.header(
     'Content-Disposition',
     `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(meta.name)}"`,
