@@ -1,4 +1,12 @@
 ARG NODE_IMAGE=node:24-bookworm-slim
+# Static ffmpeg: one ~76 MB layer with no libc dependencies. The runtime stage
+# used to `apt-get install ffmpeg`, which pulls ~40 Debian packages and costs
+# ~90s every time BuildKit's cache is cold (base image digest changed, builder
+# pruned, …). A COPY from this stage is what actually needs to run each time.
+ARG FFMPEG_IMAGE=mwader/static-ffmpeg:6.1
+
+FROM ${FFMPEG_IMAGE} AS ffmpeg
+
 FROM ${NODE_IMAGE} AS build
 # China-friendly default; override with
 #   --build-arg NPM_REGISTRY=https://registry.npmjs.org
@@ -7,7 +15,7 @@ ENV npm_config_registry=$NPM_REGISTRY
 ENV COREPACK_NPM_REGISTRY=$NPM_REGISTRY
 # ffmpeg-static's postinstall downloads a release binary from GitHub and hangs
 # behind the GFW. Its install.js only checks that FFMPEG_BIN exists, so point it
-# at /bin/true for the build stage; the runtime stage installs real ffmpeg.
+# at /bin/true for the build stage; the runtime stage copies a static ffmpeg.
 ENV FFMPEG_BIN=/bin/true
 RUN corepack enable
 WORKDIR /app
@@ -22,12 +30,12 @@ COPY src ./src
 RUN pnpm build
 
 FROM ${NODE_IMAGE} AS run
-# The runtime stage is a separate image; install real ffmpeg here.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
- && rm -rf /var/lib/apt/lists/* \
- && corepack enable \
- && mkdir -p /app/data
+# ffmpeg is fully static (no shared libs), and Node's fetch/undici uses its
+# bundled CA store, so this image needs neither apt nor ca-certificates.
+# Only ffmpeg is copied: the backend never calls ffprobe, and each static
+# binary is ~94 MB.
+COPY --from=ffmpeg /ffmpeg /usr/bin/ffmpeg
+RUN mkdir -p /app/data
 ENV FFMPEG_PATH=/usr/bin/ffmpeg
 ENV FFMPEG_BIN=/usr/bin/ffmpeg
 WORKDIR /app

@@ -135,6 +135,7 @@ It fills these when empty:
 ```env
 NPM_REGISTRY=https://registry.npmmirror.com
 NODE_IMAGE=docker.m.daocloud.io/library/node:24-bookworm-slim
+FFMPEG_IMAGE=docker.m.daocloud.io/mwader/static-ffmpeg:6.1
 SANDBOX_IMAGE=ghcr.m.daocloud.io/agent-infra/sandbox:latest
 MINIO_IMAGE=docker.m.daocloud.io/minio/minio:latest
 CADDY_IMAGE=docker.m.daocloud.io/library/caddy:2-alpine

@@ -259,6 +259,8 @@ if [[ $CN_MIRRORS -eq 1 ]]; then
   # registry-mirror (or blocked GHCR) cannot stop the deploy.
   [[ -z "$(env_get NODE_IMAGE)" ]] && \
     env_set NODE_IMAGE "docker.m.daocloud.io/library/node:24-bookworm-slim"
+  [[ -z "$(env_get FFMPEG_IMAGE)" ]] && \
+    env_set FFMPEG_IMAGE "docker.m.daocloud.io/mwader/static-ffmpeg:6.1"
   [[ -z "$(env_get MINIO_IMAGE)" ]] && \
     env_set MINIO_IMAGE "docker.m.daocloud.io/minio/minio:latest"
   [[ -z "$(env_get SANDBOX_IMAGE)" ]] && \
@@ -391,7 +393,7 @@ if ! compose pull "${PULL_SERVICES[@]}"; then
   warn "Image pull failed. For a restricted network:"
   warn "  rerun with --cn to use fully-qualified DaoCloud/npmmirror images, or"
   warn "  sudo ./scripts/setup-docker-mirror.sh --replace https://docker.m.daocloud.io https://docker.1ms.run"
-  warn "  or set NODE_IMAGE/MINIO_IMAGE/SANDBOX_IMAGE/CADDY_IMAGE in .env"
+  warn "  or set NODE_IMAGE/FFMPEG_IMAGE/MINIO_IMAGE/SANDBOX_IMAGE/CADDY_IMAGE in .env"
   exit 1
 fi
 

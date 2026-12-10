@@ -6,6 +6,9 @@ services:
         # Override the base image when docker.io is unreachable, e.g.
         # docker.m.daocloud.io/library/node:24-bookworm-slim
         NODE_IMAGE: ${NODE_IMAGE:-node:24-bookworm-slim}
+        # Static ffmpeg copied into the runtime stage (avoids apt-get on every
+        # cold build). Point at a Docker Hub mirror when docker.io is blocked.
+        FFMPEG_IMAGE: ${FFMPEG_IMAGE:-mwader/static-ffmpeg:6.1}
         # China-friendly pnpm registry. Override in .env for another network.
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     restart: unless-stopped
