@@ -3,6 +3,8 @@ ARG NODE_IMAGE=node:24-bookworm-slim
 # used to `apt-get install ffmpeg`, which pulls ~40 Debian packages and costs
 # ~90s every time BuildKit's cache is cold (base image digest changed, builder
 # pruned, …). A COPY from this stage is what actually needs to run each time.
+# Mirror note: docker.m.daocloud.io 403s this repo; use
+# docker.1ms.run/mwader/static-ffmpeg:6.1 instead (deploy.sh --cn does).
 ARG FFMPEG_IMAGE=mwader/static-ffmpeg:6.1
 
 FROM ${FFMPEG_IMAGE} AS ffmpeg

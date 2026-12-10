@@ -248,6 +248,15 @@ if [[ -z "$(env_get MUSE_TIMEZONE)" ]]; then
   env_set MUSE_TIMEZONE "Asia/Shanghai"
 fi
 
+# DaoCloud's proxy 403s mwader/static-ffmpeg (reproduced 2026-12-10: authed
+# manifest GET/HEAD both return 403) while docker.1ms.run serves it. Older
+# --cn runs persisted the broken URL in .env, so heal it here; otherwise a
+# plain re-run keeps failing at BuildKit's image resolution.
+if [[ "$(env_get FFMPEG_IMAGE)" == "docker.m.daocloud.io/mwader/static-ffmpeg:6.1" ]]; then
+  env_set FFMPEG_IMAGE "docker.1ms.run/mwader/static-ffmpeg:6.1"
+  warn "FFMPEG_IMAGE: DaoCloud returns 403 for static-ffmpeg; switching to docker.1ms.run."
+fi
+
 MINIO_PASS="$(env_get MINIO_ROOT_PASSWORD)"
 if [[ -z "$MINIO_PASS" || "$MINIO_PASS" == "museadmin123" ]]; then
   env_set MINIO_ROOT_PASSWORD "$(generate_secret 24)"
@@ -259,8 +268,9 @@ if [[ $CN_MIRRORS -eq 1 ]]; then
   # registry-mirror (or blocked GHCR) cannot stop the deploy.
   [[ -z "$(env_get NODE_IMAGE)" ]] && \
     env_set NODE_IMAGE "docker.m.daocloud.io/library/node:24-bookworm-slim"
+  # Not DaoCloud: it 403s this repository (other images are fine there).
   [[ -z "$(env_get FFMPEG_IMAGE)" ]] && \
-    env_set FFMPEG_IMAGE "docker.m.daocloud.io/mwader/static-ffmpeg:6.1"
+    env_set FFMPEG_IMAGE "docker.1ms.run/mwader/static-ffmpeg:6.1"
   [[ -z "$(env_get MINIO_IMAGE)" ]] && \
     env_set MINIO_IMAGE "docker.m.daocloud.io/minio/minio:latest"
   [[ -z "$(env_get SANDBOX_IMAGE)" ]] && \
