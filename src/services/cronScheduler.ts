@@ -481,6 +481,24 @@ export async function startScheduler(): Promise<void> {
       misfireWindowMs: 8 * 60_000,
       execute: drainDeferred,
     }),
+    // Autonomous Proactive Butler: wakes every 30 min during daytime
+    // (07:00–22:30) and decides on its own whether anything is worth a push.
+    // No user-facing automation card is involved.
+    registerHarnessJob({
+      id: 'sys:proactive-butler',
+      kind: 'heartbeat',
+      name: '自主巡检管家',
+      cronExpr: '0,30 7-22 * * *',
+      timezone,
+      retryable: false,
+      misfireWindowMs: 25 * 60_000,
+      execute: async () => {
+        const { runProactiveButlerTick } = await import('./proactiveButler.js');
+        const res = await runProactiveButlerTick({ reason: 'cron_30m' });
+        if (res.ran) console.log('[cron] proactive-butler tick:', res.summary);
+        else console.log('[cron] proactive-butler skipped:', res.skippedReason);
+      },
+    }),
   ]);
 
   await syncWorkflowSchedules();

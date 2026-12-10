@@ -45,7 +45,7 @@ function inferPushOptions(data?: Record<string, unknown>): ExpoPushOptions {
     const highRisk = data?.riskLevel === 'high';
     const isProactiveDraft = data?.proactiveOrigin === true;
     return {
-      channelId: isProactiveDraft ? 'muse_proactive_system' : 'muse_approval_system',
+      channelId: isProactiveDraft ? 'muse_proactive_v2_system' : 'muse_approval_system',
       categoryId: highRisk ? 'APPROVAL_HIGH_RISK' : 'APPROVAL_CATEGORY',
       priority: isProactiveDraft ? 'default' : 'high',
       sound: 'default',
@@ -59,7 +59,7 @@ function inferPushOptions(data?: Record<string, unknown>): ExpoPushOptions {
     };
   }
   return {
-    channelId: 'muse_proactive_system',
+    channelId: 'muse_proactive_v2_system',
     categoryId: 'PROACTIVE_CATEGORY',
     priority: 'default',
     sound: 'default',

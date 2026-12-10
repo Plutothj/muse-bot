@@ -85,6 +85,25 @@ testing.post('/proactive/decide', async (c) => {
 });
 
 /**
+ * Fires one autonomous Proactive Butler tick immediately.
+ *
+ * Lets a local machine or the server verify the 17:30 commute judgement without
+ * waiting for the real cron. `force` skips the quiet-hours / meeting / driving
+ * short-circuits (the daily budget still applies).
+ */
+testing.post('/butler/tick', async (c) => {
+  const body = (await c.req
+    .json<{ force?: boolean; reason?: string }>()
+    .catch(() => ({}))) as { force?: boolean; reason?: string };
+  const { runProactiveButlerTick } = await import('../services/proactiveButler.js');
+  const outcome = await runProactiveButlerTick({
+    force: body.force ?? true,
+    reason: body.reason ?? 'manual_test',
+  });
+  return c.json(outcome);
+});
+
+/**
  * Injects a partial live snapshot.
  *
  * The phone normally owns this state; a protocol test needs to say "the user is
