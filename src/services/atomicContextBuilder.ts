@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { desc, ne } from 'drizzle-orm';
+import { desc, eq, ne } from 'drizzle-orm';
 
 import { db } from '../db/index.js';
-import { contextEvents } from '../db/schema.js';
+import { chatMessages, contextEvents } from '../db/schema.js';
 import { listIdeas } from '../storage/spaces.js';
 import { listFacts } from '../storage/memory.js';
 import { upcomingImportantDates, importantDatesFingerprint, stripImportantDateText, type UpcomingImportantDate } from './importantDates.js';
@@ -55,6 +55,10 @@ export type AtomicWorldState = {
   importantDates: UpcomingImportantDate[];
   recentBrainRuns: BrainRunRecord[];
   userPreferences: string;
+  /** Latest user-typed chat message across threads; null until the first conversation. */
+  lastUserMessageAt: string | null;
+  /** Minutes since the user last spoke in Muse; null when there is no record yet. */
+  silenceMinutes: number | null;
   fingerprint: string;
 };
 
@@ -124,6 +128,7 @@ export function computeWorldFingerprint(input: {
   goalSummaryHash: string;
   ideaCount: number;
   upcomingBucket?: string;
+  patrolBucket?: string;
   importantDates?: readonly UpcomingImportantDate[];
 }): string {
   const s = input.snapshot;
@@ -157,6 +162,10 @@ export function computeWorldFingerprint(input: {
     goalSummaryHash: input.goalSummaryHash,
     ideaCount: input.ideaCount,
     upcomingBucket: input.upcomingBucket ?? '',
+    // Patrol slots get their own bucket (local hour + silence window): without
+    // it a static world at home makes every later patrol a no-delta skip, so
+    // the brain never re-evaluates — including "we haven't talked in hours".
+    patrolBucket: input.patrolBucket ?? '',
     importantDates: importantDatesFingerprint(input.importantDates ?? []),
   };
   return createHash('sha256').update(JSON.stringify(basis)).digest('hex').slice(0, 16);
@@ -254,6 +263,20 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
     payload: (row.payload ?? {}) as Record<string, unknown>,
   }));
 
+  const [lastUserRows] = await Promise.all([
+    db
+      .select({ createdAt: chatMessages.createdAt })
+      .from(chatMessages)
+      .where(eq(chatMessages.role, 'user'))
+      .orderBy(desc(chatMessages.createdAt))
+      .limit(1),
+  ]);
+  const lastUserMessageAt = lastUserRows[0]?.createdAt ?? null;
+  const lastAtMs = lastUserMessageAt ? Date.parse(lastUserMessageAt) : NaN;
+  const silenceMinutes = Number.isFinite(lastAtMs)
+    ? Math.max(0, Math.floor((now.getTime() - lastAtMs) / 60000))
+    : null;
+
   const goalSummaryHash = activeGoalsList.map((g) => `${g.id}:${g.progress}`).join('|');
   const upcomingBucket =
     trigger.kind === 'pre_event'
@@ -262,12 +285,17 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
         ? `${trigger.kind}:${now.toLocaleDateString('en-CA')}`
         : undefined;
 
+  const patrolBucket =
+    trigger.kind === 'patrol'
+      ? `patrol:${now.toLocaleDateString('en-CA')}:${hour}:silence${silenceMinutes === null ? 'none' : Math.floor(silenceMinutes / 120)}`
+      : undefined;
   const fingerprint = computeWorldFingerprint({
     snapshot,
     recentEventId: recentEventRows[0]?.eventId,
     goalSummaryHash,
     ideaCount: activeIdeasList.length,
     upcomingBucket,
+    patrolBucket,
     importantDates,
   });
 
@@ -292,6 +320,8 @@ export async function buildAtomicWorldState(trigger: BrainTrigger): Promise<Atom
       ...run, title: stripImportantDateText(run.title ?? '', dateFacts), reasoning: stripImportantDateText(run.reasoning, dateFacts),
     })),
     userPreferences: stripImportantDateText(preferences, dateFacts),
+    lastUserMessageAt,
+    silenceMinutes,
     fingerprint,
   };
 }
@@ -315,6 +345,16 @@ export function formatWorldStatePrompt(world: AtomicWorldState): string {
         ? `${world.settings.quietHours.start}–${world.settings.quietHours.end}（当前${world.inQuietHours ? '处于免打扰中' : '非免打扰'}）`
         : '未开启'
     }\n今日打扰预算: 已用 ${world.budget.interruptions}/${world.budget.limit} 次\n今日主动建议审批额度: 已用 ${world.budget.proactiveDraftApprovals}/${world.budget.draftApprovalLimit} 次\n</budget_and_boundaries>`,
+  );
+
+  const silenceText =
+    world.silenceMinutes === null
+      ? '尚无用户发言记录（从未在 Muse 里说过话）'
+      : world.silenceMinutes < 60
+        ? `${world.silenceMinutes} 分钟前`
+        : `${(world.silenceMinutes / 60).toFixed(1)} 小时前`;
+  sections.push(
+    `<conversation_rhythm>\n用户最近一次在 Muse 里发言: ${world.lastUserMessageAt ?? '无记录'}（距今 ${silenceText}）\n</conversation_rhythm>`,
   );
 
   if (s) {

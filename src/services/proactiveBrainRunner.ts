@@ -232,8 +232,13 @@ export function applyBrainPolicyGuardrails(input: {
   }
 
   // `balanced` confidence threshold for direct interruptions (Decision #5).
+  // Patrol `checkin_` openers are exempt: a caring opener is low-stakes by
+  // design (no fact claim to be wrong about beyond its hook), and the hook
+  // topic cooldown + daily interruption budget still bound them.
+  const isCheckin = decision.dedupTopic?.startsWith('checkin_') ?? false;
   if (
     level === 'balanced' &&
+    !isCheckin &&
     decision.action === 'notify_user' &&
     decision.urgency !== 'critical' &&
     decision.confidence < 0.72
