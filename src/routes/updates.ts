@@ -5,6 +5,8 @@ import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import type { HonoBindings, HonoVariables } from '@mastra/hono';
 
+import { resolveUpdatesPublicBase } from '../services/updatesManifest.js';
+
 /**
  * Self-hosted Expo Updates endpoint (protocol v1).
  *
@@ -49,11 +51,16 @@ function contentTypeFor(file: string): string {
   return CONTENT_TYPES[ext] ?? 'application/octet-stream';
 }
 
-/** Absolute base for manifest file URLs, honouring an explicit public origin. */
-function publicBase(c: { req: { url: string } }): string {
-  if (PUBLIC_BASE) return PUBLIC_BASE;
-  const url = new URL(c.req.url);
-  return `${url.protocol}//${url.host}`;
+/** Absolute base for manifest file URLs, honouring proxy headers. */
+function publicBase(c: {
+  req: { url: string; header: (name: string) => string | undefined };
+}): string {
+  return resolveUpdatesPublicBase({
+    configuredBase: PUBLIC_BASE,
+    forwardedProto: c.req.header('x-forwarded-proto'),
+    forwardedHost: c.req.header('x-forwarded-host'),
+    requestUrl: c.req.url,
+  });
 }
 
 updates.get('/', async (c) => {

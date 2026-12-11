@@ -7,6 +7,7 @@ export default defineConfig({
       'tests/unit/scheduler-harness.test.ts',
       'tests/unit/loop-guard-and-briefing.test.ts',
       'tests/unit/model-config.test.ts',
+      'tests/unit/updates-manifest.test.ts',
     ],
     environment: 'node',
   },
